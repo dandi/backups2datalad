@@ -6,6 +6,10 @@ holding `.git/index.lock` while reading the whole index: 000571's 177k new
 files took 15.5 h of that (#62), and git-annex's own index updates, which are
 not retried, left files unstaged while we held the lock, so the sync failed
 "still dirty after committing" (#72).
+
+It also adds a file again whose metadata is unchanged but which is missing
+from the backup: such a file used to be skipped for good, until the server
+deleted it and its metadata failed the sync as garbage (#153).
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
+import re
 import subprocess
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,7 +33,7 @@ from backups2datalad.blob import BlobBackup
 from backups2datalad.config import BackupConfig
 from backups2datalad.logging import log as plog
 from backups2datalad.manager import Manager
-from backups2datalad.util import AssetTracker
+from backups2datalad.util import AssetTracker, UnexpectedChangeError
 
 pytestmark = pytest.mark.anyio
 
@@ -62,47 +67,9 @@ async def test_process_blob_removes_only_replaced_files(
     git(repo, "annex", "add", "-q", "--", ".")
     git(repo, "commit", "-q", "-m", "Initial")
 
-    ds = AsyncDataset(repo)
-    real_remove = ds.remove
-    removed: list[str] = []
-
-    async def spy_remove(p: str) -> None:
-        removed.append(p)
-        await real_remove(p)
-
-    monkeypatch.setattr(ds, "remove", spy_remove)
-    tracker = MagicMock(spec=AssetTracker)
-    tracker.register_asset.return_value = "metadata diff"
-    blob = MagicMock(spec=BlobBackup)
-    blob.path = path
-    blob.asset = MagicMock(
-        path=path,
-        size=len(content),
-        created=datetime(2024, 1, 1, tzinfo=timezone.utc),
-        base_download_url="https://api.example/assets/1/download/",
+    removed = await run_process_blob(
+        repo, path, content, monkeypatch, md_diff="metadata diff"
     )
-    blob.sha256_digest = hashlib.sha256(content).hexdigest()
-    blob.is_binary.return_value = True
-    blob.register_url = AsyncMock()
-    blob.log = plog
-    manager = Manager(
-        config=BackupConfig(backup_root=tmp_path), gh=None, log=plog, token="token"
-    )
-    async with AsyncAnnex(repo) as annex:
-        dm = Downloader(
-            dandiset_id="000001",
-            # Embargoed, so that no S3 bucket URL is looked up
-            embargoed=True,
-            embargo_status=EmbargoStatus.EMBARGOED,
-            ds=ds,
-            manager=manager,
-            tracker=tracker,
-            s3client=MagicMock(),
-            annex=annex,
-        )
-        sender, receiver = anyio.create_memory_object_stream[ToDownload](1)
-        async with receiver:
-            await dm.process_blob(blob, sender)
     # `fromkey` stages its files when it exits, i.e. by here.
     assert removed == ([path] if case == "modified" else [])
     status = git(repo, "status", "--porcelain", "-z")
@@ -116,3 +83,123 @@ async def test_process_blob_removes_only_replaced_files(
             .readlink()
             .name.endswith(hashlib.sha256(content).hexdigest() + ".nwb")
         )
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize("case", ["present", "missing", "filtered", "verify"])
+async def test_process_blob_unchanged_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """
+    An asset whose metadata has not changed since the last backup is left
+    alone if its file is in the backup, or if the asset filter excludes it --
+    but added again if the file is missing (#153), and reported as an
+    incomplete backup in verify mode.
+    """
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "annex", "init", "-q")
+    (repo / ".gitattributes").write_text("* annex.largefiles=anything\n")
+    path = obscure_asset_path("data.nwb")
+    content = b"content\n"
+    if case == "present":
+        (repo / path).parent.mkdir(parents=True)
+        (repo / path).write_bytes(content)
+    git(repo, "annex", "add", "-q", "--", ".")
+    git(repo, "commit", "-q", "-m", "Initial")
+    config = BackupConfig(
+        backup_root=tmp_path,
+        asset_filter=re.compile("^nomatch$") if case == "filtered" else None,
+    )
+    if case == "verify":
+        with pytest.raises(UnexpectedChangeError, match="missing from the backup"):
+            await run_process_blob(
+                repo,
+                path,
+                content,
+                monkeypatch,
+                md_diff=None,
+                config=config,
+                error_on_change=True,
+            )
+        assert not (repo / path).is_symlink()
+        return
+    tracker = MagicMock(spec=AssetTracker)
+    removed = await run_process_blob(
+        repo, path, content, monkeypatch, md_diff=None, config=config, tracker=tracker
+    )
+    assert removed == []
+    tracker.finish_asset.assert_called_once_with(path)
+    status = git(repo, "status", "--porcelain", "-z")
+    assert status == (f"A  {path}\0" if case == "missing" else "")
+    if case == "missing":
+        assert (
+            (repo / path)
+            .readlink()
+            .name.endswith(hashlib.sha256(content).hexdigest() + ".nwb")
+        )
+
+
+async def run_process_blob(
+    repo: Path,
+    path: str,
+    content: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    md_diff: str | None,
+    config: BackupConfig | None = None,
+    tracker: MagicMock | None = None,
+    error_on_change: bool = False,
+) -> list[str]:
+    """
+    Run `process_blob()` on a binary asset at ``path`` with ``content``, the
+    tracker reporting ``md_diff`` for its metadata, and return the paths it
+    ran `git rm` on.
+    """
+    ds = AsyncDataset(repo)
+    real_remove = ds.remove
+    removed: list[str] = []
+
+    async def spy_remove(p: str) -> None:
+        removed.append(p)
+        await real_remove(p)
+
+    monkeypatch.setattr(ds, "remove", spy_remove)
+    if tracker is None:
+        tracker = MagicMock(spec=AssetTracker)
+    tracker.register_asset.return_value = md_diff
+    blob = MagicMock(spec=BlobBackup)
+    blob.path = path
+    blob.asset = MagicMock(
+        path=path,
+        size=len(content),
+        created=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        base_download_url="https://api.example/assets/1/download/",
+    )
+    blob.sha256_digest = hashlib.sha256(content).hexdigest()
+    blob.is_binary.return_value = True
+    blob.register_url = AsyncMock()
+    blob.log = plog
+    manager = Manager(
+        config=config or BackupConfig(backup_root=repo.parent),
+        gh=None,
+        log=plog,
+        token="token",
+    )
+    async with AsyncAnnex(repo) as annex:
+        dm = Downloader(
+            dandiset_id="000001",
+            # Embargoed, so that no S3 bucket URL is looked up
+            embargoed=True,
+            embargo_status=EmbargoStatus.EMBARGOED,
+            ds=ds,
+            manager=manager,
+            tracker=tracker,
+            s3client=MagicMock(),
+            annex=annex,
+            error_on_change=error_on_change,
+        )
+        sender, receiver = anyio.create_memory_object_stream[ToDownload](1)
+        async with receiver:
+            await dm.process_blob(blob, sender)
+    return removed

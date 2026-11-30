@@ -163,11 +163,15 @@ class Syncer:
             # to ease troubleshooting, let's list some which were GCed
             listing = ", ".join(self.garbage_assets[:3])
             if len(self.garbage_assets) > 3:
-                listing += f" and {len(self.garbage_assets) - 3} more."
+                listing += f" and {len(self.garbage_assets) - 3} more"
+            # Neither on the server nor in the backup, so the metadata is
+            # garbage either way; but how it got there wants looking into.
             raise UnexpectedChangeError(
                 f"Dandiset {self.dandiset.identifier}:"
                 f" {quantify(len(self.garbage_assets), 'asset')}"
-                f" garbage-collected from assets.json: {listing}"
+                f" garbage-collected from assets.json: {listing}."
+                "  They are neither on the server nor in the backup; once"
+                " it is clear why, rerun with --gc-assets to drop them."
             )
         self.tracker.dump()
         await self.ds.add(".dandi/assets.json")

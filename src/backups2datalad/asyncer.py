@@ -259,19 +259,38 @@ class Downloader:
             self.last_timestamp = maxdatetime(self.last_timestamp, blob.asset.created)
             dest = self.repo / blob.path
             md_diff = self.tracker.register_asset(blob.asset, force=self.config.force)
-            if md_diff is None:
-                blob.log.debug("metadata unchanged; not taking any further action")
-                self.tracker.finish_asset(blob.path)
-                return
             if not self.config.match_asset(blob.path):
                 blob.log.debug("Skipping asset")
                 self.tracker.finish_asset(blob.path)
                 return
+            # Unchanged metadata does not mean the file is in the mirror: it
+            # is recorded once git-annex reports the file added, and a file
+            # git-annex then failed to stage (#72), left behind and later
+            # cleaned away, would otherwise never be fetched again -- until
+            # the server deleted it, and its metadata failed the sync as
+            # garbage (#153).
+            missing = md_diff is None and not (dest.exists() or dest.is_symlink())
+            if md_diff is None and not missing:
+                blob.log.debug("metadata unchanged; not taking any further action")
+                self.tracker.finish_asset(blob.path)
+                return
             if self.error_on_change:
+                if missing:
+                    raise UnexpectedChangeError(
+                        f"Dandiset {self.dandiset_id}: Asset {blob.path} is"
+                        " recorded in .dandi/assets.json but missing from the"
+                        " backup; the backup is incomplete.  Repair it with"
+                        f" `update-from-backup --mode force {self.dandiset_id}`"
+                    )
                 raise UnexpectedChangeError(
                     f"Dandiset {self.dandiset_id}: Metadata for asset"
                     f" {blob.path} was changed/added but draft timestamp was"
                     f" not updated on server:\n\nMetadata diff:\n\n{md_diff}\n"
+                )
+            if missing:
+                blob.log.warning(
+                    "Metadata unchanged since the last backup, but the file is"
+                    " missing from the backup; adding it again"
                 )
             blob.log.info("Syncing")
             dest.parent.mkdir(parents=True, exist_ok=True)

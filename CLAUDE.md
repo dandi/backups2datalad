@@ -406,6 +406,19 @@ writing nothing -- can cost git-annex a batch of files:
   than closing it: replaced files still take the lock, and `fromkey` and
   `addurl` take it themselves.
 
+The files such a lost batch leaves behind are untracked, but their metadata
+is already in `.dandi/assets.json` (`finish_asset()` runs on git-annex's
+report of success) and is committed along with the files that did make it.
+Once the untracked files are cleaned away, unchanged metadata used to mean
+"nothing to do" for good, and when the server later deleted those assets
+their metadata -- for files neither on the server nor in the backup -- failed
+every sync as garbage in `dump_asset_metadata()` (#153: 001697's
+`5cbec500`, "113 files added" with 105 in its diff).  `process_blob()`
+therefore adds a blob again if its metadata is unchanged but its file is
+missing (and the asset filter admits it); `--mode verify` reports it as an
+incomplete backup.  Metadata already orphaned that way still needs one run
+with `--gc-assets`.
+
 ## Asset Paths on Command Lines
 
 Asset paths come from the archive and are passed to Git and git-annex as they
