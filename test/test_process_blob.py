@@ -9,7 +9,8 @@ not retried, left files unstaged while we held the lock, so the sync failed
 
 It also adds a file again whose metadata is unchanged but which is missing
 from the backup: such a file used to be skipped for good, until the server
-deleted it and its metadata failed the sync as garbage (#153).
+deleted it and its metadata failed the sync as garbage (#153).  And it does
+not record an asset `git annex fromkey` failed to add.
 """
 
 from __future__ import annotations
@@ -23,12 +24,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 from dandi.consts import EmbargoStatus
-from obscure import obscure_asset_path
+from obscure import OBSCURE_NAMES, obscure_asset_path
 import pytest
 
 from backups2datalad.adataset import AsyncDataset
 from backups2datalad.annex import AsyncAnnex
-from backups2datalad.asyncer import Downloader, ToDownload
+from backups2datalad.asyncer import Downloader, Report, ToDownload
 from backups2datalad.blob import BlobBackup
 from backups2datalad.config import BackupConfig
 from backups2datalad.logging import log as plog
@@ -67,7 +68,7 @@ async def test_process_blob_removes_only_replaced_files(
     git(repo, "annex", "add", "-q", "--", ".")
     git(repo, "commit", "-q", "-m", "Initial")
 
-    removed = await run_process_blob(
+    removed, _ = await run_process_blob(
         repo, path, content, monkeypatch, md_diff="metadata diff"
     )
     # `fromkey` stages its files when it exits, i.e. by here.
@@ -86,15 +87,18 @@ async def test_process_blob_removes_only_replaced_files(
 
 
 @pytest.mark.ai_generated
-@pytest.mark.parametrize("case", ["present", "missing", "filtered", "verify"])
+@pytest.mark.parametrize(
+    "case", ["present", "registered", "missing", "filtered", "verify"]
+)
 async def test_process_blob_unchanged_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """
     An asset whose metadata has not changed since the last backup is left
-    alone if its file is in the backup, or if the asset filter excludes it --
-    but added again if the file is missing (#153), and reported as an
-    incomplete backup in verify mode.
+    alone if its file is in the backup -- be it only as a link to a key
+    whose content is not here, as nearly every file of a mirror is -- or if
+    the asset filter excludes it; but it is added again if the file is
+    missing (#153), which verify mode reports as an incomplete backup.
     """
     repo = tmp_path / "ds"
     repo.mkdir()
@@ -106,6 +110,12 @@ async def test_process_blob_unchanged_metadata(
     if case == "present":
         (repo / path).parent.mkdir(parents=True)
         (repo / path).write_bytes(content)
+    elif case == "registered":
+        # As `process_blob()` itself leaves a binary asset
+        (repo / path).parent.mkdir(parents=True)
+        key = f"SHA256E-s{len(content)}--{hashlib.sha256(content).hexdigest()}.nwb"
+        git(repo, "annex", "fromkey", "--force", "--", key, path)
+        assert (repo / path).is_symlink() and not (repo / path).exists()
     git(repo, "annex", "add", "-q", "--", ".")
     git(repo, "commit", "-q", "-m", "Initial")
     config = BackupConfig(
@@ -124,21 +134,91 @@ async def test_process_blob_unchanged_metadata(
                 error_on_change=True,
             )
         assert not (repo / path).is_symlink()
+        assert git(repo, "status", "--porcelain", "-z") == ""
         return
     tracker = MagicMock(spec=AssetTracker)
-    removed = await run_process_blob(
-        repo, path, content, monkeypatch, md_diff=None, config=config, tracker=tracker
+    removed, report = await run_process_blob(
+        repo,
+        path,
+        content,
+        monkeypatch,
+        md_diff=None,
+        config=config,
+        tracker=tracker,
+        # A file that is there is nothing for verify to report
+        error_on_change=case in ("present", "registered"),
     )
     assert removed == []
     tracker.finish_asset.assert_called_once_with(path)
     status = git(repo, "status", "--porcelain", "-z")
     assert status == (f"A  {path}\0" if case == "missing" else "")
+    assert (report.readded, report.added, report.registered, report.failed) == (
+        (1, 1, 1, 0) if case == "missing" else (0, 0, 0, 0)
+    )
     if case == "missing":
         assert (
             (repo / path)
             .readlink()
             .name.endswith(hashlib.sha256(content).hexdigest() + ".nwb")
         )
+
+
+@pytest.mark.ai_generated
+async def test_process_blob_fromkey_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    An asset `git annex fromkey` did not add is counted as failed and is not
+    recorded in assets.json: recorded, it used to pass for backed up, and
+    was never tried again.
+    """
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "annex", "init", "-q")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "Initial")
+    path = obscure_asset_path("data.nwb")
+    content = b"content\n"
+    tracker = MagicMock(spec=AssetTracker)
+    register_url = AsyncMock()
+    removed, report = await run_process_blob(
+        repo,
+        path,
+        content,
+        monkeypatch,
+        md_diff="metadata diff",
+        tracker=tracker,
+        from_key=AsyncMock(return_value=False),
+        register_url=register_url,
+    )
+    assert removed == []
+    tracker.finish_asset.assert_not_called()
+    register_url.assert_not_called()
+    assert (report.added, report.registered, report.failed) == (1, 0, 1)
+    with pytest.raises(RuntimeError, match="1 asset failed to download"):
+        report.check()
+
+
+@pytest.mark.ai_generated
+async def test_from_key_reports_failure(tmp_path: Path) -> None:
+    """`AsyncAnnex.from_key()` tells its caller what git-annex answered."""
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "annex", "init", "-q")
+    path = OBSCURE_NAMES[1]
+    (repo / path).write_bytes(b"something else\n")
+    content = b"content\n"
+    async with AsyncAnnex(repo) as annex:
+        key = await annex.mkkey(
+            "data.nwb", len(content), hashlib.sha256(content).hexdigest()
+        )
+        # "already exists with different content"
+        assert not await annex.from_key(key, path)
+        assert not (repo / path).is_symlink()
+        (repo / path).unlink()
+        assert await annex.from_key(key, path)
+    assert (repo / path).readlink().name == key
 
 
 async def run_process_blob(
@@ -150,11 +230,14 @@ async def run_process_blob(
     config: BackupConfig | None = None,
     tracker: MagicMock | None = None,
     error_on_change: bool = False,
-) -> list[str]:
+    from_key: AsyncMock | None = None,
+    register_url: AsyncMock | None = None,
+) -> tuple[list[str], Report]:
     """
     Run `process_blob()` on a binary asset at ``path`` with ``content``, the
     tracker reporting ``md_diff`` for its metadata, and return the paths it
-    ran `git rm` on.
+    ran `git rm` on and its report.  ``from_key`` stands in for
+    `AsyncAnnex.from_key()`.
     """
     ds = AsyncDataset(repo)
     real_remove = ds.remove
@@ -178,15 +261,14 @@ async def run_process_blob(
     )
     blob.sha256_digest = hashlib.sha256(content).hexdigest()
     blob.is_binary.return_value = True
-    blob.register_url = AsyncMock()
+    blob.register_url = AsyncMock() if register_url is None else register_url
     blob.log = plog
-    manager = Manager(
-        config=config or BackupConfig(backup_root=repo.parent),
-        gh=None,
-        log=plog,
-        token="token",
-    )
+    if config is None:
+        config = BackupConfig(backup_root=repo.parent)
+    manager = Manager(config=config, gh=None, log=plog, token="token")
     async with AsyncAnnex(repo) as annex:
+        if from_key is not None:
+            monkeypatch.setattr(annex, "from_key", from_key)
         dm = Downloader(
             dandiset_id="000001",
             # Embargoed, so that no S3 bucket URL is looked up
@@ -202,4 +284,4 @@ async def run_process_blob(
         sender, receiver = anyio.create_memory_object_stream[ToDownload](1)
         async with receiver:
             await dm.process_blob(blob, sender)
-    return removed
+    return removed, dm.report

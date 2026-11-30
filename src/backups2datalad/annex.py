@@ -61,7 +61,11 @@ class AsyncAnnex:
                     if p is not None:
                         await p.force_aclose()
 
-    async def from_key(self, key: str, path: str) -> None:
+    async def from_key(self, key: str, path: str) -> bool:
+        """
+        Have ``path`` link to ``key``, and return whether git-annex reported
+        that done.  (Reported, not staged: see #72.)
+        """
         async with self.locks["fromkey"]:
             if self.pfromkey is None:
                 self.pfromkey = await open_git_annex(
@@ -82,7 +86,7 @@ class AsyncAnnex:
                 self.repo,
                 format_errors(r["error-messages"]),
             )
-            ### TODO: Raise an exception?
+        return bool(r["success"])
 
     async def mkkey(self, filename: str, size: int, digest: str) -> str:
         async with self.locks["examinekey"]:

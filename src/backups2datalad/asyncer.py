@@ -61,6 +61,9 @@ class Report:
     updated: int = 0
     registered: int = 0
     downloaded: int = 0
+    #: Assets added again (and so counted in `added` as well) because their
+    #: metadata was in assets.json but their files were not in the backup
+    readded: int = 0
     failed: int = 0
     hash_mismatches: int = 0
     old_unhashed: int = 0
@@ -71,6 +74,7 @@ class Report:
         self.updated += other.updated
         self.registered += other.registered
         self.downloaded += other.downloaded
+        self.readded += other.readded
         self.failed += other.failed
         self.hash_mismatches += other.hash_mismatches
         self.old_unhashed += other.old_unhashed
@@ -263,13 +267,15 @@ class Downloader:
                 blob.log.debug("Skipping asset")
                 self.tracker.finish_asset(blob.path)
                 return
-            # Unchanged metadata does not mean the file is in the mirror: it
-            # is recorded once git-annex reports the file added, and a file
-            # git-annex then failed to stage (#72), left behind and later
-            # cleaned away, would otherwise never be fetched again -- until
-            # the server deleted it, and its metadata failed the sync as
-            # garbage (#153).
-            missing = md_diff is None and not (dest.exists() or dest.is_symlink())
+            # Unchanged metadata does not mean the file is in the backup.
+            # git-annex reports a file added before it stages it, and a file
+            # it then failed to stage (#72), left untracked and cleaned away,
+            # is in assets.json all the same -- as is one an earlier run's
+            # asset filter left out.  Skipping it here meant it was never
+            # fetched again; and once the server deleted it, its metadata
+            # failed the sync as garbage (#153).  `lexists()`, as nearly
+            # every file is a link to a key whose content is not here.
+            missing = md_diff is None and not os.path.lexists(dest)
             if md_diff is None and not missing:
                 blob.log.debug("metadata unchanged; not taking any further action")
                 self.tracker.finish_asset(blob.path)
@@ -277,7 +283,7 @@ class Downloader:
             if self.error_on_change:
                 if missing:
                     raise UnexpectedChangeError(
-                        f"Dandiset {self.dandiset_id}: Asset {blob.path} is"
+                        f"Dandiset {self.dandiset_id}: Asset {blob.path!r} is"
                         " recorded in .dandi/assets.json but missing from the"
                         " backup; the backup is incomplete.  Repair it with"
                         f" `update-from-backup --mode force {self.dandiset_id}`"
@@ -288,10 +294,13 @@ class Downloader:
                     f" not updated on server:\n\nMetadata diff:\n\n{md_diff}\n"
                 )
             if missing:
-                blob.log.warning(
+                # INFO: one line per file could be thousands in the cron
+                # mail; `Syncer.sync_assets()` warns once, with the count.
+                blob.log.info(
                     "Metadata unchanged since the last backup, but the file is"
                     " missing from the backup; adding it again"
                 )
+                self.report.readded += 1
             blob.log.info("Syncing")
             dest.parent.mkdir(parents=True, exist_ok=True)
             to_update = False
@@ -333,7 +342,12 @@ class Downloader:
                         blob.asset.size,
                         blob.sha256_digest,
                     )
-                    await self.annex.from_key(key, blob.path)
+                    if not await self.annex.from_key(key, blob.path):
+                        # Logged there.  No `finish_asset()`: the asset is
+                        # not in the backup, so assets.json must not say so,
+                        # or it would never be tried again.
+                        self.report.failed += 1
+                        return
                     if not self.embargoed:
                         bucket_url = await blob.get_file_bucket_url(self.s3client)
                         await blob.register_url(self.annex, key, bucket_url)

@@ -389,10 +389,12 @@ such a bound.
 While a Dandiset syncs, git-annex's batch processes (`fromkey`, `addurl
 --with-files`) stage the files they create themselves: they queue them and
 run `git update-index` when the queue fills (`annex.queuesize`, 10240 by
-default) and when they exit, concurrently with whatever Git commands we run.
+default), on the first addition made five minutes or more after the last
+flush, and when they exit, concurrently with whatever Git commands we run.
 If `.git/index.lock` is taken at that moment, the whole queued batch is left
 unstaged, yet git-annex has already reported success for each file and still
-exits 0, so nothing we parse notices (#72).  Our `git rm`
+exits 0, so nothing we parse notices (#72).  A sync of over five minutes can
+thus lose the files of its first minutes and stage the rest.  Our `git rm`
 (`AsyncDataset.remove()`) is retried when it finds the lock taken
 (`_retry_on_git_lock()`); git-annex's flush is not.  So any Git command of
 ours that takes the lock during the asset loop -- even one that ends up
@@ -407,17 +409,58 @@ writing nothing -- can cost git-annex a batch of files:
   `addurl` take it themselves.
 
 The files such a lost batch leaves behind are untracked, but their metadata
-is already in `.dandi/assets.json` (`finish_asset()` runs on git-annex's
-report of success) and is committed along with the files that did make it.
-Once the untracked files are cleaned away, unchanged metadata used to mean
-"nothing to do" for good, and when the server later deleted those assets
-their metadata -- for files neither on the server nor in the backup -- failed
-every sync as garbage in `dump_asset_metadata()` (#153: 001697's
-`5cbec500`, "113 files added" with 105 in its diff).  `process_blob()`
-therefore adds a blob again if its metadata is unchanged but its file is
-missing (and the asset filter admits it); `--mode verify` reports it as an
-incomplete backup.  Metadata already orphaned that way still needs one run
-with `--gc-assets`.
+is in `.dandi/assets.json` already -- `finish_asset()` runs on git-annex's
+report of success -- and is committed along with the files that did make it,
+before `commit()` raises "still dirty after committing".  The untracked files
+are good: `git add` and commit them rather than clean them away.
+
+## Assets Recorded but Not in the Backup
+
+`.dandi/assets.json` can list a blob whose file the mirror lacks:
+
+- git-annex reported it added and then failed to stage it (above), and the
+  untracked file was cleaned away;
+- an earlier run's `asset_filter` left it out (`process_blob()` records the
+  metadata of an asset it skips);
+- `git annex fromkey` failed, which used to be logged and the asset recorded
+  regardless.  Now `AsyncAnnex.from_key()` returns git-annex's verdict and
+  `process_blob()` counts a failure as `Report.failed`, without
+  `finish_asset()`.  (`sync_zarr()` ignores the verdict still; a Zarr entry
+  missing locally is found by `needs_sync()`.)
+
+With its metadata unchanged, such an asset used to be "nothing to do" on
+every later sync.  And once the server deleted it, its metadata -- for a file
+neither on the server nor in the backup -- failed the sync in
+`dump_asset_metadata()` as garbage (#153).  001697's `5cbec500` says "113
+files added" and adds 105; the 8 others (`main.nf`, `*.config` and
+`submitted_date-*` files, which `is_binary()` sends to `fromkey`, among them)
+look to be the first created of that run (going by their names and
+siblings), were in no commit since, and were reported as garbage a week
+later, when their jobs were deleted.  Which of the
+first and third causes it was, only that run's log can tell.  Hence:
+
+- `process_blob()` adds a blob again if its metadata is unchanged but its
+  file is missing (`os.path.lexists()`: nearly every file of a mirror is a
+  link to a key whose content is not there) and the asset filter admits it.
+  Each is logged at INFO and counted in `Report.readded`, for one WARNING
+  from `Syncer.sync_assets()`.  A Dandiset not modified since is not synced,
+  so its mirror stays incomplete until it is, or until `--mode force`.
+- `--mode verify` reports such an asset as an incomplete backup, with that
+  repair, and repairs nothing -- also for a mirror once synced under an asset
+  filter.
+- None of this helps once the server has deleted the asset: nothing lists it
+  any more, and the garbage error is what is left.  Its remedy is
+  `update-from-backup --mode force --gc-assets <id>`, as the error says.
+  `--mode force`, because a run that got as far as that error may have
+  committed the server's timestamp already (`async_assets()` does, when it
+  downloads anything), so that a plain rerun skips the Dandiset as not
+  modified; and `git reset --hard` first if it staged the state file or
+  `prune_deleted()`'s deletions instead, which the next run would refuse as a
+  dirty mirror.
+
+To find such assets without syncing, compare the paths in a mirror's
+`.dandi/assets.json` with `git ls-tree -r --name-only HEAD` (Zarrs are
+listed there too, as submodules).
 
 ## Asset Paths on Command Lines
 
