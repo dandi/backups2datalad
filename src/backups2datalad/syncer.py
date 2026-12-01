@@ -72,6 +72,9 @@ class Syncer:
     deleted: int = 0
     # value of garbage_assets will be assigned but to pacify mypy - assign factory
     garbage_assets: list[str] = field(default_factory=list)
+    #: How many records of assets without files in the backup were dropped
+    #: from assets.json when it was loaded (`AssetTracker.drop_orphans()`)
+    orphans: int = 0
     report: Report = field(init=False, default_factory=Report)
 
     @property
@@ -185,6 +188,11 @@ class Syncer:
             msgparts.append(
                 f"{quantify(len(self.garbage_assets), 'asset')} garbage-collected"
                 " from .dandi/assets.json"
+            )
+        if self.orphans:
+            msgparts.append(
+                f"{quantify(self.orphans, 'asset')} recorded without files"
+                " dropped from .dandi/assets.json"
             )
         if futures := self.tracker.future_qty:
             msgparts.append(f"{quantify(futures, 'asset')} not yet downloaded")

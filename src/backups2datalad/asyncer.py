@@ -301,6 +301,10 @@ class Downloader:
                     # which are not retried, lose their files while we hold
                     # that lock (#72).
                     await self.ds.remove(blob.path)
+                    # The record goes with the file it described: should the
+                    # replacement then fail to arrive, a commit is not to list
+                    # an asset whose file was just removed from it.
+                    self.tracker.forget_asset(blob.path)
             if to_update:
                 # Text files above the size limit are annexed as well; cf. the
                 # `.gitattributes` policy set by `cfg_dandiset`.
@@ -592,10 +596,17 @@ async def stage_recorded_assets(
     to stage are an error: the commit would list assets the backup lacks, and
     nothing would ever fetch them (#153).
     """
+
+    def is_file(path: str) -> bool:
+        # Not a directory: a Zarr's clone is `git submodule add`'s to stage,
+        # along with its entry in `.gitmodules`
+        p = ds.pathobj / path
+        return p.is_symlink() or p.is_file()
+
     unstaged = tracker.get_unstaged(await ds.get_asset_files(), config)
     if not unstaged:
         return
-    present = [p for p in unstaged if os.path.lexists(ds.pathobj / p)]
+    present = [p for p in unstaged if is_file(p)]
     if present:
         log.warning(
             "%s reported added by git-annex but not staged (index locked?);"
@@ -606,11 +617,17 @@ async def stage_recorded_assets(
         await ds.stage(present)
         unstaged = tracker.get_unstaged(await ds.get_asset_files(), config)
     if unstaged:
+        missing = [p for p in unstaged if not os.path.lexists(ds.pathobj / p)]
+        if len(missing) == len(unstaged):
+            where = "not in the working tree"
+        elif not missing:
+            where = "in the working tree"
+        else:
+            where = f"{len(missing)} of them not in the working tree"
         raise RuntimeError(
             f"{ds.path}: {quantify(len(unstaged), 'asset')} recorded in"
-            " .dandi/assets.json but not staged, and"
-            f" {'not ' if len(unstaged) > len(present) else ''}in the working"
-            f" tree; not committing: {abbreviate_paths(unstaged)}"
+            f" .dandi/assets.json but not staged, and {where}; not committing:"
+            f" {abbreviate_paths(unstaged)}"
         )
 
 

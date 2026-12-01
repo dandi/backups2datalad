@@ -123,6 +123,13 @@ class AssetTracker:
             p for p in self.asset_metadata if p not in index and config.match_asset(p)
         )
 
+    def forget_asset(self, asset_path: str) -> None:
+        """
+        Drop the record of an asset whose file is being removed from the
+        backup in order to be replaced; `finish_asset()` records its successor
+        """
+        self.asset_metadata.pop(asset_path, None)
+
     def finish_asset(self, asset_path: str) -> None:
         self.asset_metadata[asset_path] = self.in_progress.pop(asset_path)
 

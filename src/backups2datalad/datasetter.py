@@ -369,6 +369,7 @@ class DandiDatasetter(AsyncResource):
             ds=ds,
             tracker=tracker,
             error_on_change=error_on_change,
+            orphans=len(orphans),
         )
 
         # Fix Zarr submodule URLs if needed (without making GitHub API calls)

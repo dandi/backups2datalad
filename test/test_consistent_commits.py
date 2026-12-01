@@ -12,22 +12,39 @@ right when it is loaded.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 from pathlib import Path
 import re
 import subprocess
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import anyio
+from dandi.consts import EmbargoStatus
 from obscure import OBSCURE_NAMES, obscure_asset_path
 import pytest
 
-from backups2datalad import adataset
+from backups2datalad import adataset, asyncer, datasetter
 from backups2datalad.adataset import AsyncDataset
-from backups2datalad.asyncer import stage_recorded_assets
+from backups2datalad.annex import AsyncAnnex
+from backups2datalad.asyncer import (
+    Downloader,
+    ToDownload,
+    abbreviate_paths,
+    async_assets,
+    stage_recorded_assets,
+)
+from backups2datalad.blob import BlobBackup
 from backups2datalad.config import BackupConfig
+from backups2datalad.datasetter import DandiDatasetter
 from backups2datalad.logging import log as plog
-from backups2datalad.util import AssetTracker
+from backups2datalad.manager import Manager
+from backups2datalad.syncer import Syncer
+from backups2datalad.util import AssetTracker, UnexpectedChangeError
 
 pytestmark = pytest.mark.anyio
 
@@ -88,10 +105,6 @@ def ours(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     ]
 
 
-def warned(record: logging.LogRecord) -> bool:
-    return "1 asset reported added" in record.getMessage()
-
-
 def make_tracker(repo: Path, *paths: str) -> AssetTracker:
     return AssetTracker(
         filepath=repo / ".dandi" / "assets.json",
@@ -138,55 +151,82 @@ def test_drop_orphans(tmp_path: Path, filtered: bool) -> None:
     unless an asset filter leaves it out of this run.
     """
     kept, gone = obscure_asset_path("kept.nwb"), obscure_asset_path("gone.nwb")
+    # A Zarr is recorded like any asset, and is no exception
+    zarr = obscure_asset_path("gone.zarr")
     assets_json = tmp_path / ".dandi" / "assets.json"
     assets_json.parent.mkdir()
-    assets_json.write_text(json.dumps([{"path": gone}, {"path": kept}]))
+    assets_json.write_text(json.dumps([{"path": p} for p in (gone, kept, zarr)]))
     tracker = AssetTracker.from_dataset(tmp_path, {kept})
     config = BackupConfig(
         backup_root=tmp_path,
         asset_filter=re.compile("kept") if filtered else None,
     )
-    assert tracker.drop_orphans(config) == ([] if filtered else [gone])
-    assert set(tracker.asset_metadata) == ({kept, gone} if filtered else {kept})
+    assert tracker.drop_orphans(config) == ([] if filtered else sorted([gone, zarr]))
+    assert set(tracker.asset_metadata) == ({kept, gone, zarr} if filtered else {kept})
     assert tracker.local_assets == {kept}
 
 
 @pytest.mark.ai_generated
 @pytest.mark.parametrize("lock_goes", [True, False])
+@pytest.mark.parametrize("tracked", [False, True])
 async def test_add_sees_to_staging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     lock_goes: bool,
+    tracked: bool,
 ) -> None:
     """
-    `git annex add` exits 0 having left the file unstaged if the index was
+    `git annex add` exits 0 having left the file as it was if the index was
     locked when it came to update it.  `AsyncDataset.add()` asks Git whether
-    the file got staged and tries again, a limited number of times.
+    the file got staged and tries again, a limited number of times -- for a
+    new file and for a change to a tracked one, as `.dandi/assets.json` is.
     """
     repo = make_repo(tmp_path)
-    monkeypatch.setattr(adataset, "STAGING_RETRY_DELAYS", (0.3, 0.3))
+    # As for a mirror's small text files, which its policy keeps in Git
+    git(repo, "config", "annex.largefiles", "nothing")
+    monkeypatch.setattr(adataset, "STAGING_RETRY_DELAYS", (0.01, 0.01))
     path = OBSCURE_NAMES[1]
+    if tracked:
+        (repo / path).write_text("old\n")
+        git(repo, "add", "--", path)
+        git(repo, "commit", "-q", "-m", "Old")
     (repo / path).write_text("text\n")
+    staged, unstaged = (
+        (f"M  {path}\0", f" M {path}\0")
+        if tracked
+        else (
+            f"A  {path}\0",
+            f"?? {path}\0",
+        )
+    )
     ds = AsyncDataset(repo)
     index_lock = repo / ".git" / "index.lock"
     index_lock.touch()
+    real_call_annex = ds.call_annex
+    calls = 0
 
-    async def unlock() -> None:
-        await anyio.sleep(0.1)
-        index_lock.unlink()
+    async def call_annex(*args: str | Path, **kwargs: Any) -> None:
+        # The lock goes once git-annex has lost its update to it, not after
+        # some time git-annex may or may not have needed to get that far
+        nonlocal calls
+        calls += 1
+        await real_call_annex(*args, **kwargs)
+        if lock_goes and calls == 1:
+            index_lock.unlink()
 
+    monkeypatch.setattr(ds, "call_annex", call_annex)
     with caplog.at_level(logging.WARNING, logger="backups2datalad"):
         if lock_goes:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(unlock)
-                await ds.add(path)
-            assert status(repo) == f"A  {path}\0"
+            await ds.add(path)
+            assert calls == 2
+            assert status(repo) == staged
         else:
             with pytest.raises(RuntimeError, match="unstaged 3 times over"):
                 await ds.add(path)
             index_lock.unlink()
-            assert status(repo) == f"?? {path}\0"
+            assert calls == 3
+            assert status(repo) == unstaged
     retries = [r for r in ours(caplog) if "unstaged" in r.getMessage()]
     assert len(retries) == (1 if lock_goes else 2)
 
@@ -202,53 +242,97 @@ async def test_stage_recorded_assets(
     repo = make_repo(tmp_path)
     lost = obscure_asset_path("lost.nwb")
     staged = obscure_asset_path("staged.nwb")
+    # As `addurl` leaves a file it took for Git's, with its update lost
+    text = obscure_asset_path("lost.tsv")
     git(repo, "annex", "fromkey", "--force", "--", KEY, staged)
     lose_fromkey(repo, lost)
+    (repo / text).write_text("a\tb\n")
     ds = AsyncDataset(repo)
     with caplog.at_level(logging.WARNING, logger="backups2datalad"):
         await stage_recorded_assets(
             ds,
-            make_tracker(repo, staged, lost),
+            make_tracker(repo, staged, lost, text),
             BackupConfig(backup_root=tmp_path),
             plog,
         )
-    assert status(repo) == "".join(f"A  {p}\0" for p in sorted([lost, staged]))
-    assert [warned(r) for r in ours(caplog)] == [True]
+    assert status(repo) == "".join(f"A  {p}\0" for p in sorted([lost, staged, text]))
+    assert ["2 assets reported added" in r.getMessage() for r in ours(caplog)] == [True]
     await ds.commit("Assets")
     assert status(repo) == ""
-    assert git(repo, "ls-tree", "-r", "--name-only", "-z", "HEAD").split("\0")[
-        :-1
-    ] == sorted([lost, staged])
+    modes = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", "HEAD").split("\0")[:-1]:
+        info, _, name = entry.partition("\t")
+        modes[name] = info.split()[0]
+    assert modes == {lost: "120000", staged: "120000", text: "100644"}
 
 
 @pytest.mark.ai_generated
-@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "one_staged", "none_staged", "present", "directory", "filtered"],
+)
 async def test_stage_recorded_assets_refuses_missing(
-    tmp_path: Path, filtered: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """
-    A recorded asset with no file to stage means the commit would list an
-    asset the backup lacks: no commit is to be made of that -- unless an
-    asset filter leaves the asset out of this run.
+    A recorded asset that is still not in the index after staging means the
+    commit would list an asset it lacks: no commit is to be made of that --
+    unless an asset filter leaves the asset out of this run.  What could be
+    staged is, and the error says of the rest whether their files exist.  A
+    directory -- a Zarr cloned but not added as a submodule -- is not staged:
+    that would commit a submodule `.gitmodules` does not list.
     """
     repo = make_repo(tmp_path)
-    there, gone = obscure_asset_path("there.nwb"), obscure_asset_path("gone.nwb")
+    # A Zarr without its submodule is as missing as a blob without its file
+    there, gone = obscure_asset_path("there.nwb"), obscure_asset_path("gone.zarr")
+    lost = obscure_asset_path("lost.nwb")
     git(repo, "annex", "fromkey", "--force", "--", KEY, there)
+    paths = [there] if case == "present" else [there, gone]
+    if case in ("one_staged", "none_staged", "present"):
+        lose_fromkey(repo, lost)
+        paths.append(lost)
+    elif case == "directory":
+        (repo / gone).mkdir(parents=True)
+        git(repo / gone, "init", "-q")
+        git(repo / gone, "commit", "-q", "--allow-empty", "-m", "A Zarr")
     ds = AsyncDataset(repo)
-    tracker = make_tracker(repo, there, gone)
+    if case in ("none_staged", "present"):
+        # Staging that stages nothing, whatever the reason
+        monkeypatch.setattr(ds, "stage", AsyncMock())
+    tracker = make_tracker(repo, *paths)
     config = BackupConfig(
         backup_root=tmp_path,
-        asset_filter=re.compile("there") if filtered else None,
+        asset_filter=re.compile("there") if case == "filtered" else None,
     )
-    if filtered:
+    if case == "filtered":
         await stage_recorded_assets(ds, tracker, config, plog)
     else:
         with pytest.raises(RuntimeError) as excinfo:
             await stage_recorded_assets(ds, tracker, config, plog)
-        msg = str(excinfo.value)
-        assert "1 asset recorded in .dandi/assets.json but not staged" in msg
-        assert "not in the working tree; not committing" in msg
-    assert status(repo) == f"A  {there}\0"
+        what, left = {
+            "missing": ("1 asset", "not in the working tree"),
+            "one_staged": ("1 asset", "not in the working tree"),
+            "none_staged": ("2 assets", "1 of them not in the working tree"),
+            "present": ("1 asset", "in the working tree"),
+            "directory": ("1 asset", "in the working tree"),
+        }[case]
+        named = {
+            "missing": [gone],
+            "one_staged": [gone],
+            "none_staged": sorted([gone, lost]),
+            "present": [lost],
+            "directory": [gone],
+        }[case]
+        assert str(excinfo.value) == (
+            f"{repo}: {what} recorded in .dandi/assets.json but not staged,"
+            f" and {left}; not committing: {abbreviate_paths(named)}"
+        )
+    in_index = [there, lost] if case == "one_staged" else [there]
+    untracked = {"none_staged": [lost], "present": [lost], "directory": [f"{gone}/"]}
+    assert status(repo) == "".join(
+        [f"A  {p}\0" for p in sorted(in_index)]
+        + [f"?? {p}\0" for p in untracked.get(case, [])]
+    )
 
 
 @pytest.mark.ai_generated
@@ -270,3 +354,247 @@ async def test_stage_retries_while_index_locked(tmp_path: Path) -> None:
         await ds.stage([path])
     assert status(repo) == f"A  {path}\0"
     assert ds.lock.value == 1
+
+
+@pytest.mark.ai_generated
+async def test_stage_takes_paths_literally(tmp_path: Path) -> None:
+    """
+    `AsyncDataset.stage()` stages the files named, not what their names
+    match as patterns: "a[1].nwb" is not to take "a1.nwb" along.
+    """
+    repo = make_repo(tmp_path)
+    for name in ("a[1].nwb", "a1.nwb", "-a.nwb"):
+        (repo / name).write_text("x\n")
+    await AsyncDataset(repo).stage(["a[1].nwb", "-a.nwb"])
+    assert status(repo) == "A  -a.nwb\0A  a[1].nwb\0?? a1.nwb\0"
+
+
+@pytest.mark.ai_generated
+async def test_replaced_asset_is_forgotten_with_its_file(tmp_path: Path) -> None:
+    """
+    The record of an asset being replaced goes when its file is removed:
+    should the new version then fail to arrive, the record would list an
+    asset the backup no longer has, and the commit be refused for it.
+    """
+    repo = make_repo(tmp_path)
+    path = obscure_asset_path("data.nwb")
+    git(repo, "annex", "fromkey", "--force", "--", KEY, path)
+    git(repo, "commit", "-q", "-m", "Old version")
+    tracker = make_tracker(repo, path)
+    content = b"new content\n"
+    blob = MagicMock(spec=BlobBackup)
+    blob.path = path
+    blob.asset = MagicMock(
+        path=path,
+        size=len(content),
+        created=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        base_download_url="https://api.example/assets/1/download/",
+    )
+    blob.asset.json_dict.return_value = {"path": path, "modified": "new"}
+    blob.sha256_digest = hashlib.sha256(content).hexdigest()
+    blob.is_binary.return_value = True
+    blob.register_url = AsyncMock()
+    blob.log = plog
+    ds = AsyncDataset(repo)
+    async with AsyncAnnex(repo) as annex:
+        annex.from_key = AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("no new version")
+        )
+        dm = Downloader(
+            dandiset_id="000001",
+            embargoed=True,
+            embargo_status=EmbargoStatus.EMBARGOED,
+            ds=ds,
+            manager=make_manager(tmp_path),
+            tracker=tracker,
+            s3client=MagicMock(),
+            annex=annex,
+        )
+        sender, receiver = anyio.create_memory_object_stream[ToDownload](1)
+        async with receiver:
+            with pytest.raises(RuntimeError, match="no new version"):
+                await dm.process_blob(blob, sender)
+    assert status(repo) == f"D  {path}\0"
+    assert tracker.asset_metadata == {}
+    # So that a commit of this state is one the check lets through
+    await stage_recorded_assets(ds, tracker, BackupConfig(backup_root=tmp_path), plog)
+
+
+def make_manager(tmp_path: Path) -> Manager:
+    return Manager(
+        config=BackupConfig(backup_root=tmp_path), gh=None, log=plog, token="token"
+    )
+
+
+async def run_sync_dataset(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_archive: list[str],
+    add: str | None = None,
+    error_on_change: bool = False,
+) -> bool:
+    """
+    Run the real `DandiDatasetter.sync_dataset()` on ``repo`` with the asset
+    loop replaced: the archive has the assets ``in_archive``, all of them
+    backed up already but for ``add``, which the loop adds the way git-annex
+    does when it loses its update of the index.
+    """
+
+    async def sync_assets(self: Syncer, _assets: list) -> None:
+        if add is not None:
+            lose_fromkey(repo, add)
+            self.tracker.asset_metadata[add] = {"path": add}
+        for p in in_archive:
+            self.tracker.remote_assets.add(p)
+            self.tracker.local_assets.discard(p)
+
+    monkeypatch.setattr(Syncer, "sync_assets", sync_assets)
+    monkeypatch.setattr(datasetter, "update_dandiset_metadata", AsyncMock())
+    monkeypatch.setattr(datasetter, "fetch_stable_assets", AsyncMock(return_value=[]))
+    dandiset = MagicMock()
+    dandiset.identifier = "000001"
+    dandiset.version_id = "draft"
+    dandiset.version.modified = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    dandiset.embargo_status = EmbargoStatus.OPEN
+    return await DandiDatasetter.sync_dataset(
+        MagicMock(),
+        dandiset,
+        AsyncDataset(repo),
+        make_manager(tmp_path),
+        error_on_change,
+    )
+
+
+def make_mirror(tmp_path: Path, files: list[str], recorded: list[str]) -> Path:
+    """A mirror with ``files`` committed and ``recorded`` in its assets.json"""
+    repo = make_repo(tmp_path)
+    for p in files:
+        git(repo, "annex", "fromkey", "--force", "--", KEY, p)
+    (repo / ".dandi").mkdir()
+    (repo / ".dandi" / "assets.json").write_text(
+        json.dumps([{"path": p} for p in sorted(recorded)])
+    )
+    git(repo, "add", "--", ".dandi/assets.json")
+    git(repo, "commit", "-q", "-m", "Mirror")
+    return repo
+
+
+def recorded_in(repo: Path, commit: str = "HEAD") -> list[str]:
+    return [
+        md["path"]
+        for md in json.loads(git(repo, "show", f"{commit}:.dandi/assets.json"))
+    ]
+
+
+def files_in(repo: Path, commit: str = "HEAD") -> list[str]:
+    return [
+        p
+        for p in git(repo, "ls-tree", "-r", "--name-only", "-z", commit).split("\0")
+        if p and not p.startswith(".dandi/")
+    ]
+
+
+@pytest.mark.ai_generated
+async def test_sync_commits_what_git_annex_left_unstaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A sync whose asset loop had git-annex lose an update of the index (#72)
+    ends in a commit that has the file, where it ended in one that recorded
+    the asset without it, and in "still dirty after committing".
+    """
+    kept, lost = obscure_asset_path("kept.nwb"), obscure_asset_path("lost.nwb")
+    repo = make_mirror(tmp_path, [kept], [kept])
+    assert await run_sync_dataset(
+        repo, tmp_path, monkeypatch, in_archive=[kept, lost], add=lost
+    )
+    assert status(repo) == ""
+    assert recorded_in(repo) == files_in(repo) == sorted([kept, lost])
+
+
+@pytest.mark.ai_generated
+async def test_asset_loop_commits_what_git_annex_left_unstaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The commit `async_assets()` makes of the assets it synced has the file
+    of one whose update of the index git-annex lost, like the final commit
+    of the sync does.
+    """
+    kept, lost = obscure_asset_path("kept.nwb"), obscure_asset_path("lost.nwb")
+    repo = make_mirror(tmp_path, [kept], [kept])
+    when = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    async def run_downloader(dm: Downloader, aia: AsyncIterator[Any]) -> None:
+        async for _ in aia:
+            pass
+        lose_fromkey(repo, lost)
+        dm.tracker.asset_metadata[lost] = {"path": lost}
+        dm.report.registered += 1
+        dm.last_timestamp = when
+
+    async def no_versions(**kwargs: bool) -> AsyncIterator[Any]:
+        assert kwargs == {"include_draft": False}
+        published: list[Any] = []
+        for version in published:
+            yield version
+
+    monkeypatch.setattr(asyncer, "run_downloader", run_downloader)
+    dandiset = MagicMock()
+    dandiset.identifier = "000001"
+    dandiset.version_id = "draft"
+    dandiset.version.modified = when
+    dandiset.embargo_status = EmbargoStatus.OPEN
+    dandiset.aget_versions = no_versions
+    report = await async_assets(
+        dandiset,
+        AsyncDataset(repo),
+        make_manager(tmp_path),
+        make_tracker(repo, kept),
+        [],
+    )
+    assert report.commits == 1
+    assert status(repo) == ""
+    assert recorded_in(repo) == files_in(repo) == sorted([kept, lost])
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize("verify", [False, True])
+async def test_sync_drops_records_without_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    verify: bool,
+) -> None:
+    """
+    A mirror whose assets.json records an asset it has no file for, as
+    earlier commits left some (#153), has the record dropped by its next
+    sync, and says so in the commit; verifying, the sync reports it as an
+    incomplete backup and changes nothing.
+    """
+    kept, gone = obscure_asset_path("kept.nwb"), obscure_asset_path("gone.nwb")
+    repo = make_mirror(tmp_path, [kept], [kept, gone])
+    head = git(repo, "rev-parse", "HEAD")
+    with caplog.at_level(logging.WARNING, logger="backups2datalad"):
+        if verify:
+            with pytest.raises(UnexpectedChangeError, match="backup is incomplete"):
+                await run_sync_dataset(
+                    repo, tmp_path, monkeypatch, in_archive=[kept], error_on_change=True
+                )
+            assert git(repo, "rev-parse", "HEAD") == head
+            assert ours(caplog) == []
+        else:
+            assert await run_sync_dataset(
+                repo, tmp_path, monkeypatch, in_archive=[kept]
+            )
+            assert recorded_in(repo) == files_in(repo) == [kept]
+            assert git(repo, "log", "-1", "--format=%s").strip() == (
+                "[backups2datalad] 1 asset recorded without files dropped from"
+                " .dandi/assets.json"
+            )
+            assert [
+                "1 asset recorded in .dandi/assets.json but missing" in r.getMessage()
+                for r in ours(caplog)
+            ] == [True]
+    assert status(repo) == ""

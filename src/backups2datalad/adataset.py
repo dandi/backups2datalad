@@ -735,27 +735,28 @@ class AsyncDataset:
 
     async def stage(self, paths: Iterable[str]) -> None:
         """
-        `git add` ``paths``, which must be relative to the root of the
-        dataset, trying again while the index is locked
+        Add the files at ``paths``, which must be relative to the root of the
+        dataset, to the index as they are in the working tree, trying again
+        while the index is locked
         """
         pathlist = list(paths)
         if not pathlist:
             return
+        # `git update-index`, which takes the paths literally and in one
+        # pass: `git add --pathspec-from-file` matches each path against
+        # every file, and took 166 s for 80k of them.
+        stdin = "".join(f"{p}\0" for p in pathlist).encode("utf-8")
 
         async def _do_stage() -> None:
-            with tempfile.NamedTemporaryFile(mode="w") as fp:
-                for p in pathlist:
-                    print(p, end="\0", file=fp)
-                fp.flush()
-                # `--literal-pathspecs`: see `remove()`
-                await self.call_git(
-                    "--literal-pathspecs",
-                    "add",
-                    f"--pathspec-from-file={fp.name}",
-                    "--pathspec-file-nul",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
+            await self.call_git(
+                "update-index",
+                "--add",
+                "-z",
+                "--stdin",
+                input=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
 
         async with self.lock:
             await self._retry_on_git_lock(

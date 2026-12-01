@@ -420,26 +420,48 @@ that from happening, none of them a look at each file:
 - `AsyncDataset.add()` -- `git annex add`, which stages our own metadata
   files -- asks Git whether the file got staged, and tries again
   (`STAGING_RETRY_DELAYS`) if not: git-annex exits 0 either way.
-- `stage_recorded_assets()` (`asyncer.py`), called before each commit of a
-  sync, compares the paths recorded as backed up with the index
-  (`AsyncDataset.get_asset_files()`, one `git ls-files`).  Those not in the
-  index but in the working tree, which is what a lost update leaves, are
-  `git add`ed with a WARNING (`AsyncDataset.stage()`, which waits out a lock
-  on the index as `remove()` does).  If any is then still not in the index,
-  no commit is made and the sync fails.
-- `AssetTracker.drop_orphans()`, called when the record is loaded, drops the
-  metadata of assets that are not in the index, with a WARNING.  A mirror
-  already holding such records thus gets those assets added again like new
-  ones, and forgets the ones the archive has deleted since, with no garbage
-  error.  `--mode verify` reports them as an incomplete backup instead, and
-  repairs nothing.
+- `stage_recorded_assets()` (`asyncer.py`), called before the two commits of
+  a sync that can change `assets.json` (`async_assets()`'s and
+  `sync_dataset()`'s last), compares the paths recorded as backed up with the
+  index (`AsyncDataset.get_asset_files()`, one `git ls-files`).  Those not in
+  the index but in the working tree, which is what a lost update leaves, are
+  staged with a WARNING: `AsyncDataset.stage()`, a `git update-index --add`
+  fed the paths (so they are not pathspecs) that waits out a lock on the
+  index as `remove()` does.  If any is then still not in the index, no commit
+  is made and the sync fails.
+- `AssetTracker.drop_orphans()`, called when a sync loads the record, drops
+  the metadata of assets that are not in the index, with a WARNING and a part
+  in the commit message ("N assets recorded without files dropped from
+  .dandi/assets.json").  The sync then adds those still in the archive again
+  like new ones, and has forgotten those the archive deleted since, so they
+  raise no garbage error.
+
+For the last to hold up, a record has to go when its file does:
+`process_blob()` drops the record of an asset it replaces
+(`AssetTracker.forget_asset()`) along with the `git rm` of the old file, so
+that a replacement that then fails to arrive does not leave a record without
+a file -- which `stage_recorded_assets()` would refuse to commit.
+
+A mirror already holding such records keeps them until it is next synced.
+One whose Dandiset has not changed since is skipped by `update_dandiset()`,
+so repairing it takes `update-from-backup --mode force <id>`.  `--mode
+verify` does sync it, and raises `UnexpectedChangeError` ("the backup is
+incomplete") instead of dropping anything -- when the Dandiset's timestamp
+is unchanged, that is: a Dandiset that did change is synced by verify as by
+any other mode, and so repaired.  A mirror found dirty with recorded files
+left untracked is better staged and committed than cleaned: cleaning turns
+them into such records, for the next sync to register all over again.
 
 The same listing replaced the walk of the working tree (`dataset_files()`,
 there since the first version of the script) that told `AssetTracker` which
-files the mirror has: 55 ms instead of 2.3 s for 100k files, and the same
-answer on a clean mirror, which a sync requires.
+files the mirror has: 55 ms instead of 2.3 s for 100k files.  A sync requires
+a clean mirror, and there the two agree but for what Git does not report as
+dirt: files it ignores (the walk listed them, and `prune_deleted()` "deleted"
+them, to no effect, on every run), and index entries with nothing in the
+working tree (skip-worktree; a submodule neither checked out nor listed in
+`.gitmodules`), which the walk missed.  A mirror is expected to have neither.
 
-An asset filter exempts the assets it leaves out from the last two: a
+An asset filter exempts the assets it leaves out from the last two checks: a
 filtered run records their metadata without their files.
 
 ## Asset Paths on Command Lines
