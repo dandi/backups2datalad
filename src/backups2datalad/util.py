@@ -50,6 +50,9 @@ class AssetTracker:
     future_assets: set[str] = field(init=False, default_factory=set)
     #: Paths of assets fetched from the remote server
     remote_assets: set[str] = field(init=False, default_factory=set)
+    #: How many records `drop_orphans()` dropped that no commit message has
+    #: accounted for yet (`take_dropped()`)
+    dropped: int = field(init=False, default=0)
 
     @classmethod
     def from_dataset(cls, dspath: Path, local_assets: set[str]) -> AssetTracker:
@@ -112,7 +115,17 @@ class AssetTracker:
         )
         for p in orphans:
             del self.asset_metadata[p]
+        self.dropped += len(orphans)
         return orphans
+
+    def take_dropped(self) -> int:
+        """
+        Return how many records `drop_orphans()` dropped, for the message of
+        the commit that takes them out of assets.json -- the first one made
+        after a `dump()` -- and 0 from then on
+        """
+        dropped, self.dropped = self.dropped, 0
+        return dropped
 
     def get_unstaged(self, index: set[str], config: BackupConfig) -> list[str]:
         """
@@ -332,6 +345,14 @@ def describe_failed_dandisets(
         else:
             msg += "; see the 'Job failed' lines in the log for the rest"
     return msg
+
+
+def describe_dropped(qty: int) -> str:
+    """The part of a commit message for records `drop_orphans()` dropped"""
+    return (
+        f"{quantify(qty, 'asset')} recorded without files dropped from"
+        " .dandi/assets.json"
+    )
 
 
 def quantify(qty: int, singular: str, plural: str | None = None) -> str:

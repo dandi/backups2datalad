@@ -424,17 +424,22 @@ that from happening, none of them a look at each file:
   a sync that can change `assets.json` (`async_assets()`'s and
   `sync_dataset()`'s last), compares the paths recorded as backed up with the
   index (`AsyncDataset.get_asset_files()`, one `git ls-files`).  Those not in
-  the index but in the working tree, which is what a lost update leaves, are
-  staged with a WARNING: `AsyncDataset.stage()`, a `git update-index --add`
-  fed the paths (so they are not pathspecs) that waits out a lock on the
-  index as `remove()` does.  If any is then still not in the index, no commit
-  is made and the sync fails.
+  the index but in the working tree as a file or a link, which is what a lost
+  update leaves, are staged with a WARNING: `AsyncDataset.stage()`, a `git
+  update-index --add` fed the paths (so they are not pathspecs) that waits out
+  a lock on the index as `remove()` does.  A directory is not staged: a Zarr
+  cloned but not added as a submodule would be committed without its entry in
+  `.gitmodules`.  If any recorded asset is then still not in the index, no
+  commit is made and the sync fails.
 - `AssetTracker.drop_orphans()`, called when a sync loads the record, drops
-  the metadata of assets that are not in the index, with a WARNING and a part
-  in the commit message ("N assets recorded without files dropped from
-  .dandi/assets.json").  The sync then adds those still in the archive again
-  like new ones, and has forgotten those the archive deleted since, so they
-  raise no garbage error.
+  the metadata of assets that are not in the index, with a WARNING.  The sync
+  then adds those still in the archive again like new ones, and has forgotten
+  those the archive deleted since, so they raise no garbage error.  The
+  commit that takes the records out of `assets.json` -- the first one made
+  after the record is dumped, be it `async_assets()`'s or the last
+  (`AssetTracker.take_dropped()`) -- says "N assets recorded without files
+  dropped from .dandi/assets.json".  A run that finds the asset listing
+  unstable dumps nothing, and so says nothing of them.
 
 For the last to hold up, a record has to go when its file does:
 `process_blob()` drops the record of an asset it replaces

@@ -14,7 +14,7 @@ from .config import BackupConfig
 from .logging import PrefixedLogger
 from .manager import Manager
 from .register_s3 import register_s3urls
-from .util import AssetTracker, UnexpectedChangeError, quantify
+from .util import AssetTracker, UnexpectedChangeError, describe_dropped, quantify
 
 
 def ssh_to_https_url(url: str) -> str:
@@ -72,9 +72,9 @@ class Syncer:
     deleted: int = 0
     # value of garbage_assets will be assigned but to pacify mypy - assign factory
     garbage_assets: list[str] = field(default_factory=list)
-    #: How many records of assets without files in the backup were dropped
-    #: from assets.json when it was loaded (`AssetTracker.drop_orphans()`)
-    orphans: int = 0
+    #: How many records `AssetTracker.drop_orphans()` dropped that our final
+    #: commit is the one to take out of assets.json; set when that is dumped
+    dropped: int = 0
     report: Report = field(init=False, default_factory=Report)
 
     @property
@@ -174,6 +174,8 @@ class Syncer:
             )
         self.tracker.dump()
         await self.ds.add(".dandi/assets.json")
+        # Unless a commit of the asset loop's reported them already
+        self.dropped = self.tracker.take_dropped()
 
     def get_commit_message(self) -> str:
         msgparts = []
@@ -189,11 +191,8 @@ class Syncer:
                 f"{quantify(len(self.garbage_assets), 'asset')} garbage-collected"
                 " from .dandi/assets.json"
             )
-        if self.orphans:
-            msgparts.append(
-                f"{quantify(self.orphans, 'asset')} recorded without files"
-                " dropped from .dandi/assets.json"
-            )
+        if self.dropped:
+            msgparts.append(describe_dropped(self.dropped))
         if futures := self.tracker.future_qty:
             msgparts.append(f"{quantify(futures, 'asset')} not yet downloaded")
         if not msgparts:

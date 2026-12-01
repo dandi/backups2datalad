@@ -768,8 +768,9 @@ class AsyncDataset:
         Return the paths of the files in the index, less our own metadata
         files: the assets backed up, Zarrs (submodules) included.  This reads
         the index only, where a walk of the working tree would `stat` every
-        file -- and with the dataset clean, as a sync requires it to be, the
-        two agree.
+        file.  With the dataset clean, as a sync requires it to be, the two
+        agree but for what Git does not count as dirt: files it ignores are
+        not listed here, and entries with nothing checked out are.
         """
         return {
             p

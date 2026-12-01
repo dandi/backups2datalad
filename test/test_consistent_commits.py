@@ -433,12 +433,15 @@ async def run_sync_dataset(
     in_archive: list[str],
     add: str | None = None,
     error_on_change: bool = False,
+    stable: bool = True,
 ) -> bool:
     """
     Run the real `DandiDatasetter.sync_dataset()` on ``repo`` with the asset
     loop replaced: the archive has the assets ``in_archive``, all of them
     backed up already but for ``add``, which the loop adds the way git-annex
-    does when it loses its update of the index.
+    does when it loses its update of the index.  The Dandiset's metadata has
+    changed; unless ``stable``, so does its asset listing while we fetch it,
+    so that the assets are not synced.
     """
 
     async def sync_assets(self: Syncer, _assets: list) -> None:
@@ -449,9 +452,19 @@ async def run_sync_dataset(
             self.tracker.remote_assets.add(p)
             self.tracker.local_assets.discard(p)
 
+    async def update_dandiset_metadata(*_args: Any, **_kwargs: Any) -> None:
+        (repo / "dandiset.yaml").write_text("name: changed\n")
+        git(repo, "add", "--", "dandiset.yaml")
+
     monkeypatch.setattr(Syncer, "sync_assets", sync_assets)
-    monkeypatch.setattr(datasetter, "update_dandiset_metadata", AsyncMock())
-    monkeypatch.setattr(datasetter, "fetch_stable_assets", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        datasetter, "update_dandiset_metadata", update_dandiset_metadata
+    )
+    monkeypatch.setattr(
+        datasetter,
+        "fetch_stable_assets",
+        AsyncMock(return_value=[] if stable else None),
+    )
     dandiset = MagicMock()
     dandiset.identifier = "000001"
     dandiset.version_id = "draft"
@@ -487,11 +500,15 @@ def recorded_in(repo: Path, commit: str = "HEAD") -> list[str]:
     ]
 
 
+def subject(repo: Path) -> str:
+    return git(repo, "log", "-1", "--format=%s").strip()
+
+
 def files_in(repo: Path, commit: str = "HEAD") -> list[str]:
     return [
         p
         for p in git(repo, "ls-tree", "-r", "--name-only", "-z", commit).split("\0")
-        if p and not p.startswith(".dandi/")
+        if p and not p.startswith(".dandi/") and p != "dandiset.yaml"
     ]
 
 
@@ -523,8 +540,12 @@ async def test_asset_loop_commits_what_git_annex_left_unstaged(
     of the sync does.
     """
     kept, lost = obscure_asset_path("kept.nwb"), obscure_asset_path("lost.nwb")
-    repo = make_mirror(tmp_path, [kept], [kept])
+    gone = obscure_asset_path("gone.nwb")
+    repo = make_mirror(tmp_path, [kept], [kept, gone])
     when = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    manager = make_manager(tmp_path)
+    tracker = AssetTracker.from_dataset(repo, {kept})
+    assert tracker.drop_orphans(manager.config) == [gone]
 
     async def run_downloader(dm: Downloader, aia: AsyncIterator[Any]) -> None:
         async for _ in aia:
@@ -532,6 +553,7 @@ async def test_asset_loop_commits_what_git_annex_left_unstaged(
         lose_fromkey(repo, lost)
         dm.tracker.asset_metadata[lost] = {"path": lost}
         dm.report.registered += 1
+        dm.report.added += 1
         dm.last_timestamp = when
 
     async def no_versions(**kwargs: bool) -> AsyncIterator[Any]:
@@ -547,16 +569,17 @@ async def test_asset_loop_commits_what_git_annex_left_unstaged(
     dandiset.version.modified = when
     dandiset.embargo_status = EmbargoStatus.OPEN
     dandiset.aget_versions = no_versions
-    report = await async_assets(
-        dandiset,
-        AsyncDataset(repo),
-        make_manager(tmp_path),
-        make_tracker(repo, kept),
-        [],
-    )
+    report = await async_assets(dandiset, AsyncDataset(repo), manager, tracker, [])
     assert report.commits == 1
     assert status(repo) == ""
     assert recorded_in(repo) == files_in(repo) == sorted([kept, lost])
+    # This commit took the dropped record out of assets.json, so it says so,
+    # and the one `sync_dataset()` ends with will not say it again
+    assert subject(repo) == (
+        "[backups2datalad] 1 file added, 1 asset recorded without files"
+        " dropped from .dandi/assets.json"
+    )
+    assert tracker.take_dropped() == 0
 
 
 @pytest.mark.ai_generated
@@ -589,7 +612,7 @@ async def test_sync_drops_records_without_files(
                 repo, tmp_path, monkeypatch, in_archive=[kept]
             )
             assert recorded_in(repo) == files_in(repo) == [kept]
-            assert git(repo, "log", "-1", "--format=%s").strip() == (
+            assert subject(repo) == (
                 "[backups2datalad] 1 asset recorded without files dropped from"
                 " .dandi/assets.json"
             )
@@ -598,3 +621,22 @@ async def test_sync_drops_records_without_files(
                 for r in ours(caplog)
             ] == [True]
     assert status(repo) == ""
+
+
+@pytest.mark.ai_generated
+async def test_unsynced_assets_leave_dropped_records_unmentioned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A run that does not sync the assets, their listing having changed while
+    it was fetched, does not rewrite assets.json: its commit is not to say
+    that records were dropped from it, which is for a later run to do.
+    """
+    kept, gone = obscure_asset_path("kept.nwb"), obscure_asset_path("gone.nwb")
+    repo = make_mirror(tmp_path, [kept], [kept, gone])
+    assert await run_sync_dataset(
+        repo, tmp_path, monkeypatch, in_archive=[kept], stable=False
+    )
+    assert status(repo) == ""
+    assert subject(repo) == "[backups2datalad] Only some metadata updates"
+    assert recorded_in(repo) == sorted([kept, gone])

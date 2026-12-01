@@ -339,7 +339,8 @@ class DandiDatasetter(AsyncResource):
             manager.log.info("Fixed GitHub remote URL to match embargo status")
 
         # From the index, not from a walk of the working tree: the mirror was
-        # just found clean, so the two agree, and the index is one read.
+        # just found clean, so the two agree -- but for files Git ignores,
+        # which are no assets -- and the index is one read.
         tracker = await anyio.to_thread.run_sync(
             AssetTracker.from_dataset, ds.pathobj, await ds.get_asset_files()
         )
@@ -358,8 +359,8 @@ class DandiDatasetter(AsyncResource):
                 )
             manager.log.warning(
                 "%s recorded in .dandi/assets.json but missing from the"
-                " backup (%s); dropped from the record, and those still in"
-                " the archive will be added again",
+                " backup (%s); not taking them for backed up, so that those"
+                " still in the archive get added again",
                 quantify(len(orphans), "asset"),
                 abbreviate_paths(orphans),
             )
@@ -369,7 +370,6 @@ class DandiDatasetter(AsyncResource):
             ds=ds,
             tracker=tracker,
             error_on_change=error_on_change,
-            orphans=len(orphans),
         )
 
         # Fix Zarr submodule URLs if needed (without making GitHub API calls)

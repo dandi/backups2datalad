@@ -40,6 +40,7 @@ from .util import (
     AssetTracker,
     MirrorMissingError,
     UnexpectedChangeError,
+    describe_dropped,
     format_errors,
     key2hash,
     maxdatetime,
@@ -75,12 +76,14 @@ class Report:
         self.hash_mismatches += other.hash_mismatches
         self.old_unhashed += other.old_unhashed
 
-    def get_commit_message(self) -> str:
+    def get_commit_message(self, dropped: int = 0) -> str:
         msgparts = []
         if self.added:
             msgparts.append(f"{quantify(self.added, 'file')} added")
         if self.updated:
             msgparts.append(f"{quantify(self.updated, 'file')} updated")
+        if dropped:
+            msgparts.append(describe_dropped(dropped))
         if not msgparts:
             msgparts.append("Only some metadata updates")
         return f"[backups2datalad] {', '.join(msgparts)}"
@@ -758,8 +761,12 @@ async def async_assets(
                             ds, tracker, manager.config, manager.log
                         )
                         manager.log.info("Committing changes")
+                        # This commit has assets.json as just dumped, so it
+                        # is the one to say what was dropped from it
                         await ds.commit(
-                            message=dm.report.get_commit_message(),
+                            message=dm.report.get_commit_message(
+                                dropped=tracker.take_dropped()
+                            ),
                             commit_date=timestamp,
                         )
                         manager.log.debug("Commit made")
