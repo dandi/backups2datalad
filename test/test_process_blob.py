@@ -386,6 +386,66 @@ async def test_sync_assets_warns_of_readded_assets(
     assert warnings == ([expected] if readded else [])
 
 
+@pytest.mark.ai_generated
+@pytest.mark.parametrize("gc_assets", [False, True])
+async def test_dump_asset_metadata_garbage(tmp_path: Path, gc_assets: bool) -> None:
+    """
+    Metadata for an asset neither on the server nor in the backup fails the
+    sync, naming the asset and the command that drops it -- the whole
+    command, as a plain rerun may be skipped or refused (#153) -- and is
+    dropped with ``gc_assets``.
+    """
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "annex", "init", "-q")
+    kept, gone = obscure_asset_path("kept.json"), obscure_asset_path("gone.json")
+    (repo / kept).parent.mkdir(parents=True)
+    (repo / kept).write_text("{}\n")
+    assets_json = repo / ".dandi" / "assets.json"
+    assets_json.parent.mkdir()
+    assets_json.write_text(json.dumps([{"path": gone}, {"path": kept}]))
+    git(repo, "add", "--", kept, ".dandi/assets.json")
+    git(repo, "commit", "-q", "-m", "Initial")
+    tracker = AssetTracker.from_dataset(repo)
+    assert set(tracker.asset_metadata) == {kept, gone}
+    # As the asset loop leaves things for an asset the server still lists
+    tracker.remote_assets.add(kept)
+    tracker.local_assets.discard(kept)
+    dandiset = MagicMock()
+    dandiset.identifier = "000001"
+    dandiset.version_id = "draft"
+    syncer = Syncer(
+        manager=Manager(
+            config=BackupConfig(backup_root=tmp_path, gc_assets=gc_assets),
+            gh=None,
+            log=plog,
+            token="token",
+        ),
+        dandiset=dandiset,
+        ds=AsyncDataset(repo),
+        tracker=tracker,
+        error_on_change=False,
+    )
+    await syncer.prune_deleted()
+    assert syncer.deleted == 0
+    if not gc_assets:
+        with pytest.raises(UnexpectedChangeError) as excinfo:
+            await syncer.dump_asset_metadata()
+        msg = str(excinfo.value)
+        assert "1 asset garbage-collected from assets.json" in msg
+        assert gone in msg
+        assert "`update-from-backup --mode force --gc-assets 000001`" in msg
+        assert git(repo, "status", "--porcelain", "-z") == ""
+        return
+    await syncer.dump_asset_metadata()
+    assert [md["path"] for md in json.loads(assets_json.read_text())] == [kept]
+    assert git(repo, "status", "--porcelain", "-z") == "M  .dandi/assets.json\0"
+    assert syncer.get_commit_message() == (
+        "[backups2datalad] 1 asset garbage-collected from .dandi/assets.json"
+    )
+
+
 async def run_process_blob(
     repo: Path,
     path: str,
