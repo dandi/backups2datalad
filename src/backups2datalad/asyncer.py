@@ -61,6 +61,9 @@ class Report:
     updated: int = 0
     registered: int = 0
     downloaded: int = 0
+    #: Assets added again (and so counted in `added` as well) because their
+    #: metadata was in assets.json but their files were not in the backup
+    readded: int = 0
     failed: int = 0
     hash_mismatches: int = 0
     old_unhashed: int = 0
@@ -71,6 +74,7 @@ class Report:
         self.updated += other.updated
         self.registered += other.registered
         self.downloaded += other.downloaded
+        self.readded += other.readded
         self.failed += other.failed
         self.hash_mismatches += other.hash_mismatches
         self.old_unhashed += other.old_unhashed
@@ -88,7 +92,9 @@ class Report:
     def check(self) -> None:
         errors: list[str] = []
         if self.failed:
-            errors.append(f"{quantify(self.failed, 'asset')} failed to download")
+            errors.append(
+                f"{quantify(self.failed, 'asset')} failed to download or register"
+            )
         if self.hash_mismatches:
             errors.append(
                 f"{quantify(self.hash_mismatches, 'asset')} had the wrong hash"
@@ -259,24 +265,48 @@ class Downloader:
             self.last_timestamp = maxdatetime(self.last_timestamp, blob.asset.created)
             dest = self.repo / blob.path
             md_diff = self.tracker.register_asset(blob.asset, force=self.config.force)
-            if md_diff is None:
-                blob.log.debug("metadata unchanged; not taking any further action")
-                self.tracker.finish_asset(blob.path)
-                return
             if not self.config.match_asset(blob.path):
                 blob.log.debug("Skipping asset")
                 self.tracker.finish_asset(blob.path)
                 return
+            # Unchanged metadata does not mean the file is in the backup.
+            # git-annex reports a file added before it stages it, and a file
+            # it then failed to stage (#72), left untracked and cleaned away,
+            # is in assets.json all the same -- as is one an earlier run's
+            # asset filter left out.  Skipping it here meant it was never
+            # fetched again; and once the server deleted it, its metadata
+            # failed the sync as garbage (#153).  `lexists()`, as nearly
+            # every file is a link to a key whose content is not here.
+            missing = md_diff is None and not os.path.lexists(dest)
+            if md_diff is None and not missing:
+                blob.log.debug("metadata unchanged; not taking any further action")
+                self.tracker.finish_asset(blob.path)
+                return
             if self.error_on_change:
+                if missing:
+                    raise UnexpectedChangeError(
+                        f"Dandiset {self.dandiset_id}: Asset {blob.path!r} is"
+                        " recorded in .dandi/assets.json but missing from the"
+                        " backup; the backup is incomplete.  Repair it with"
+                        f" `update-from-backup --mode force {self.dandiset_id}`"
+                    )
                 raise UnexpectedChangeError(
                     f"Dandiset {self.dandiset_id}: Metadata for asset"
                     f" {blob.path} was changed/added but draft timestamp was"
                     f" not updated on server:\n\nMetadata diff:\n\n{md_diff}\n"
                 )
+            if missing:
+                # INFO: one line per file could be thousands in the cron
+                # mail; `Syncer.sync_assets()` warns once, with the count.
+                blob.log.info(
+                    "Metadata unchanged since the last backup, but the file is"
+                    " missing from the backup; adding it again"
+                )
+                self.report.readded += 1
             blob.log.info("Syncing")
             dest.parent.mkdir(parents=True, exist_ok=True)
             to_update = False
-            if not (dest.exists() or dest.is_symlink()):
+            if not os.path.lexists(dest):
                 blob.log.info("Not in dataset; will add")
                 to_update = True
                 self.report.added += 1
@@ -314,7 +344,12 @@ class Downloader:
                         blob.asset.size,
                         blob.sha256_digest,
                     )
-                    await self.annex.from_key(key, blob.path)
+                    if not await self.annex.from_key(key, blob.path):
+                        # Logged there.  The asset is not in the backup, so
+                        # assets.json must not say it is.
+                        self.tracker.fail_asset(blob.path)
+                        self.report.failed += 1
+                        return
                     if not self.embargoed:
                         bucket_url = await blob.get_file_bucket_url(self.s3client)
                         await blob.register_url(self.annex, key, bucket_url)
@@ -502,6 +537,7 @@ class Downloader:
                     )
                     self.need_add.append(data["file"])
                 else:
+                    self.tracker.fail_asset(data["file"])
                     self.report.failed += 1
             else:
                 path = data["file"]

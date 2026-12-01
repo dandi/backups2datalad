@@ -140,6 +140,17 @@ class Syncer:
         self.log.info(
             "%s successfully downloaded", quantify(report.downloaded, "asset")
         )
+        if report.readded:
+            # One line for the lot (each has its own at INFO).  Either an
+            # earlier run recorded files it did not get committed (#72,
+            # #153), or it ran under an asset filter that left them out.
+            # Counted before the attempt: one that failed is in the error
+            # `check()` raises next.
+            self.log.warning(
+                "%s recorded in .dandi/assets.json had no file in the"
+                " backup and had to be added again",
+                quantify(report.readded, "asset"),
+            )
         report.check()
         self.report.update(report)
 
@@ -163,11 +174,24 @@ class Syncer:
             # to ease troubleshooting, let's list some which were GCed
             listing = ", ".join(self.garbage_assets[:3])
             if len(self.garbage_assets) > 3:
-                listing += f" and {len(self.garbage_assets) - 3} more."
+                listing += f" and {len(self.garbage_assets) - 3} more"
+            # Metadata for assets neither on the server nor in the backup is
+            # garbage whatever put it there, but that wants looking into.
+            # The whole command, as a plain rerun may not get this far: this
+            # run may have committed the server's timestamp already (so the
+            # next one skips the Dandiset as not modified), or left the
+            # state file or deletions staged (so the next one refuses the
+            # dirty mirror).
+            dandiset_id = self.dandiset.identifier
             raise UnexpectedChangeError(
-                f"Dandiset {self.dandiset.identifier}:"
+                f"Dandiset {dandiset_id}:"
                 f" {quantify(len(self.garbage_assets), 'asset')}"
-                f" garbage-collected from assets.json: {listing}"
+                f" garbage-collected from assets.json: {listing}."
+                "  Such metadata is for assets neither on the server nor in"
+                " the backup; once it is clear why, drop it with"
+                f" `update-from-backup --mode force --gc-assets {dandiset_id}`"
+                " (after `git reset --hard` in the mirror, should this run"
+                " have left it dirty)"
             )
         self.tracker.dump()
         await self.ds.add(".dandi/assets.json")
