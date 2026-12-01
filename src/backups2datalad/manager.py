@@ -96,7 +96,7 @@ class Manager(AsyncResource):
         if contact:
             desc = f"{contact}, {desc}"
         versions = 0
-        async for v in dandiset.aget_versions(include_draft=False):
+        async for _ in dandiset.aget_versions(include_draft=False):
             versions += 1
         if versions:
             desc = f"{quantify(versions, 'release')}, {desc}"

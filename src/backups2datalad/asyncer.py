@@ -314,7 +314,14 @@ class Downloader:
                         blob.asset.size,
                         blob.sha256_digest,
                     )
-                    await self.annex.from_key(key, blob.path)
+                    # Under the dataset's lock, held until the answer is
+                    # in, as `fromkey` may flush its queue of index updates
+                    # before it answers -- once full, or if its previous
+                    # addition is over five minutes old -- and a flush that
+                    # finds `.git/index.lock` taken, by a `git rm` of ours
+                    # or a flush of `addurl`'s, is lost without a word (#72).
+                    async with self.ds.lock:
+                        await self.annex.from_key(key, blob.path)
                     if not self.embargoed:
                         bucket_url = await blob.get_file_bucket_url(self.s3client)
                         await blob.register_url(self.annex, key, bucket_url)
@@ -456,7 +463,11 @@ class Downloader:
                 async for td in self.download_receiver:
                     if not self.in_progress:
                         # Lock dataset while there are any downloads in
-                        # progress in order to prevent conflicts with `git rm`.
+                        # progress in order to prevent conflicts with `git rm`
+                        # and with `fromkey`'s additions, whose timed flush
+                        # git-annex does not keep apart from `addurl`'s.
+                        # Released by `pop_in_progress()`, or by
+                        # `read_addurl()` should `addurl` leave any unanswered.
                         await self.ds.lock.acquire()
                     # A path must not be in flight twice: the first result
                     # would pop the entry and the second would then hit a
@@ -515,6 +526,21 @@ class Downloader:
                     dl.blob,
                     name=f"check_unannexed_hash:{dl.blob.path}",
                 )
+        if self.in_progress:
+            # `addurl` is gone without having answered for these.  Left
+            # alone, they would be neither downloaded nor counted as failed,
+            # and the lock would stay taken, for everything else that takes
+            # it to wait on for good.
+            unanswered = list(self.in_progress)
+            self.log.error(
+                "`git annex addurl` exited without reporting on %s: %s%s",
+                quantify(len(unanswered), "download"),
+                ", ".join(map(shlex.quote, unanswered[:5])),
+                " ..." if len(unanswered) > 5 else "",
+            )
+            for path in unanswered:
+                self.report.failed += 1
+                self.pop_in_progress(path)
         self.log.debug("Done reading from addurl")
 
     async def check_unannexed_hash(self, blob: BlobBackup) -> None:
