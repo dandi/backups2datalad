@@ -440,9 +440,25 @@ writing nothing -- can cost git-annex a batch of files:
   being replaced, never for a new one.  It used to run one per new file, each
   taking the lock and reading the whole index (~0.2 s at 177k entries) with
   nothing to remove: 000571's 177k new files took 15.5 h of it (#62), and the
-  run ended "still dirty after committing".  This narrows the window rather
-  than closing it: replaced files still take the lock, and `fromkey` and
-  `addurl` take it themselves.
+  run ended "still dirty after committing".
+- A `git rm` of ours and git-annex's additions exclude each other through
+  `AsyncDataset.lock`.  `remove()` holds it for its `git rm`;
+  `feed_addurl()` takes it when a first download is sent off and
+  `pop_in_progress()` releases it when none is in progress any more; and
+  `process_blob()` holds it for each `fromkey` request, since `fromkey`
+  flushes, if it does, before it answers.  That last one was missing: a
+  `fromkey` addition made after a pause could flush right into a `git rm` of
+  a file being replaced, which is the likely account of 001697 below.  The
+  price is that registrations wait while downloads are in progress, and the
+  other way round, where they used to overlap.
+- Should `addurl` exit without answering for a download, `read_addurl()`
+  counts it as failed and releases the lock; left taken, everything above
+  would wait on it for good.
+
+What that leaves: the flushes at exit, when nothing of ours runs in the
+mirror; and Git commands of other processes -- a `git status` in a shell
+takes `index.lock` too.  Zarr syncs do their `git rm` and their `fromkey`
+calls one after the other in a single task.
 
 The files such a lost batch leaves behind are untracked, but their metadata
 is in `.dandi/assets.json` already -- `finish_asset()` runs on git-annex's
@@ -482,8 +498,10 @@ garbage a week later, when their jobs were deleted.  The mirror's `git-annex`
 branch has that run registering URLs at 05:48:54-55 UTC and then not until
 06:05:15 -- a pause after which the next addition flushes what was queued
 before it -- and nothing was committed for 19 hours after, while assets kept
-arriving.  That fits a lost flush and a mirror left dirty until cleaned by
-hand, not a failed `fromkey`.  What held the lock is not known (not another
+arriving.  The run's log (`2026.11.22.05.00.11Z.log`) has 001697 fail "still
+dirty after committing", and no `git rm` of ours finding the lock taken.  So:
+a lost flush, not a failed `fromkey`, and a mirror then refused as dirty
+until cleaned by hand.  What held the lock is not known (not another
 git-annex process's flush, as above; the `git rm` of two logs being replaced
 at that moment is the likely candidate), nor what
 the run was waiting for, nor how just the one text file came to be lost with

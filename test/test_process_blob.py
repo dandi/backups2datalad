@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 import logging
@@ -215,6 +216,93 @@ async def test_process_blob_fromkey_failure(
         report.check()
 
 
+@pytest.mark.ai_generated
+async def test_process_blob_fromkey_waits_for_dataset_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    `fromkey` is not told of an asset while the dataset's lock is taken, as
+    it is for the duration of a `git rm` of ours: git-annex may update the
+    index before it answers, and an update that finds `.git/index.lock` in
+    its way is lost, with the file reported as added all the same (#72).
+    """
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "annex", "init", "-q")
+    # Have git-annex flush its queue on every addition, which it otherwise
+    # does only on one made over five minutes after the previous one
+    git(repo, "config", "annex.queuesize", "1")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "Initial")
+    path = obscure_asset_path("data.nwb")
+    content = b"content\n"
+    ds = AsyncDataset(repo)
+    index_lock = repo / ".git" / "index.lock"
+    # As `AsyncDataset.remove()` has things while its `git rm` runs
+    await ds.lock.acquire()
+    index_lock.touch()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(
+            partial(
+                run_process_blob,
+                repo,
+                path,
+                content,
+                monkeypatch,
+                md_diff="metadata diff",
+                ds=ds,
+            )
+        )
+        await anyio.sleep(2)
+        assert not (repo / path).is_symlink()
+        index_lock.unlink()
+        ds.lock.release()
+    assert ds.lock.value == 1
+    assert git(repo, "status", "--porcelain", "-z") == f"A  {path}\0"
+
+
+@pytest.mark.ai_generated
+async def test_read_addurl_unanswered(tmp_path: Path) -> None:
+    """
+    Downloads `addurl` exited without answering for are counted as failed,
+    and the dataset's lock, taken while any download is in progress, is
+    released: `fromkey` additions and `git rm` wait for it.
+    """
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    tracker = MagicMock(spec=AssetTracker)
+    ds = AsyncDataset(repo)
+    dm = Downloader(
+        dandiset_id="000001",
+        embargoed=True,
+        embargo_status=EmbargoStatus.EMBARGOED,
+        ds=ds,
+        manager=Manager(
+            config=BackupConfig(backup_root=tmp_path), gh=None, log=plog, token="token"
+        ),
+        tracker=tracker,
+        s3client=MagicMock(),
+        annex=MagicMock(spec=AsyncAnnex),
+    )
+    dm.nursery = MagicMock()
+    dm.addurl = cast(TextProcess, FakeAddurl())
+    paths = [obscure_asset_path(f"data{i}.json") for i in range(2)]
+    # As `feed_addurl()` does on sending the first URL off
+    await ds.lock.acquire()
+    for p in paths:
+        blob = MagicMock(spec=BlobBackup)
+        blob.path = p
+        dm.in_progress[p] = ToDownload(blob=blob, url="https://example.com/1")
+    await dm.read_addurl()
+    assert dm.in_progress == {}
+    assert ds.lock.value == 1
+    assert [c.args for c in tracker.fail_asset.call_args_list] == [(p,) for p in paths]
+    tracker.finish_asset.assert_not_called()
+    with pytest.raises(RuntimeError, match="2 assets failed to download"):
+        dm.report.check()
+
+
 class FakeAddurl:
     """Stands in for the `git annex addurl --batch` process: its output."""
 
@@ -391,14 +479,17 @@ async def run_process_blob(
     error_on_change: bool = False,
     from_key: AsyncMock | None = None,
     register_url: AsyncMock | None = None,
+    ds: AsyncDataset | None = None,
 ) -> tuple[list[str], Report]:
     """
     Run `process_blob()` on a binary asset at ``path`` with ``content``, the
     tracker reporting ``md_diff`` for its metadata, and return the paths it
     ran `git rm` on and its report.  ``from_key`` stands in for
-    `AsyncAnnex.from_key()`.
+    `AsyncAnnex.from_key()`; ``ds`` is the dataset at ``repo``, for a test
+    that holds its lock.
     """
-    ds = AsyncDataset(repo)
+    if ds is None:
+        ds = AsyncDataset(repo)
     real_remove = ds.remove
     removed: list[str] = []
 
