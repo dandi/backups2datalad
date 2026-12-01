@@ -15,11 +15,15 @@ not record an asset `git annex fromkey` failed to add.
 
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import datetime, timezone
 import hashlib
+import json
+import logging
 from pathlib import Path
 import re
 import subprocess
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -28,12 +32,14 @@ from obscure import OBSCURE_NAMES, obscure_asset_path
 import pytest
 
 from backups2datalad.adataset import AsyncDataset
+from backups2datalad.aioutil import TextProcess
 from backups2datalad.annex import AsyncAnnex
 from backups2datalad.asyncer import Downloader, Report, ToDownload
 from backups2datalad.blob import BlobBackup
 from backups2datalad.config import BackupConfig
 from backups2datalad.logging import log as plog
 from backups2datalad.manager import Manager
+from backups2datalad.syncer import Syncer
 from backups2datalad.util import AssetTracker, UnexpectedChangeError
 
 pytestmark = pytest.mark.anyio
@@ -193,10 +199,108 @@ async def test_process_blob_fromkey_failure(
     )
     assert removed == []
     tracker.finish_asset.assert_not_called()
+    tracker.fail_asset.assert_called_once_with(path)
     register_url.assert_not_called()
     assert (report.added, report.registered, report.failed) == (1, 0, 1)
     with pytest.raises(RuntimeError, match="1 asset failed to download"):
         report.check()
+
+
+class FakeAddurl:
+    """Stands in for the `git annex addurl --batch` process: its output."""
+
+    def __init__(self, *lines: str) -> None:
+        self.lines = list(lines)
+
+    def __aiter__(self) -> FakeAddurl:
+        return self
+
+    async def __anext__(self) -> str:
+        if not self.lines:
+            raise StopAsyncIteration
+        return self.lines.pop(0)
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize("git_add_failed", [False, True])
+async def test_read_addurl_failure(tmp_path: Path, git_add_failed: bool) -> None:
+    """
+    A download that failed is counted and its asset forgotten (see
+    `test_fail_asset_drops_previous_metadata`), unless it was only git-annex's
+    `git add` that failed: that file is there, and is added by us later.
+    """
+    repo = tmp_path / "ds"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    path = obscure_asset_path("data.json")
+    tracker = MagicMock(spec=AssetTracker)
+    blob = MagicMock(spec=BlobBackup)
+    blob.path = path
+    ds = AsyncDataset(repo)
+    dm = Downloader(
+        dandiset_id="000001",
+        embargoed=True,
+        embargo_status=EmbargoStatus.EMBARGOED,
+        ds=ds,
+        manager=Manager(
+            config=BackupConfig(backup_root=tmp_path), gh=None, log=plog, token="token"
+        ),
+        tracker=tracker,
+        s3client=MagicMock(),
+        annex=MagicMock(spec=AsyncAnnex),
+    )
+    dm.nursery = MagicMock()
+    dm.addurl = cast(
+        TextProcess,
+        FakeAddurl(
+            json.dumps(
+                {
+                    "file": path,
+                    "success": False,
+                    "error-messages": [
+                        "git add exited 123" if git_add_failed else "download failed"
+                    ],
+                }
+            )
+        ),
+    )
+    # As `feed_addurl()` does on sending the first URL off
+    await ds.lock.acquire()
+    dm.in_progress[path] = ToDownload(blob=blob, url="https://example.com/1")
+    await dm.read_addurl()
+    assert dm.in_progress == {}
+    # Released, as no download is in progress any more
+    assert ds.lock.value == 1
+    tracker.finish_asset.assert_not_called()
+    if git_add_failed:
+        tracker.fail_asset.assert_not_called()
+        assert (dm.need_add, dm.report.failed) == ([path], 0)
+    else:
+        tracker.fail_asset.assert_called_once_with(path)
+        assert (dm.need_add, dm.report.failed) == ([], 1)
+
+
+@pytest.mark.ai_generated
+def test_fail_asset_drops_previous_metadata(tmp_path: Path) -> None:
+    """
+    An asset that could not be added is not in the backup: the file its new
+    version was to replace is removed by then, so the metadata of the
+    previous version must not stay in assets.json either.
+    """
+    old = {"path": "replaced.nwb", "modified": "2024-01-01T00:00:00Z"}
+    kept = {"path": "kept.nwb", "modified": "2024-01-01T00:00:00Z"}
+    tracker = AssetTracker(
+        filepath=tmp_path / ".dandi" / "assets.json",
+        local_assets={"replaced.nwb", "kept.nwb"},
+        asset_metadata={"replaced.nwb": old, "kept.nwb": kept},
+    )
+    tracker.in_progress["replaced.nwb"] = {**old, "modified": "2024-02-02T00:00:00Z"}
+    tracker.in_progress["new.nwb"] = {"path": "new.nwb"}
+    tracker.fail_asset("replaced.nwb")
+    tracker.fail_asset("new.nwb")
+    tracker.fail_asset("never-registered.nwb")
+    assert tracker.in_progress == {}
+    assert tracker.asset_metadata == {"kept.nwb": kept}
 
 
 @pytest.mark.ai_generated
@@ -219,6 +323,52 @@ async def test_from_key_reports_failure(tmp_path: Path) -> None:
         (repo / path).unlink()
         assert await annex.from_key(key, path)
     assert (repo / path).readlink().name == key
+
+
+@pytest.mark.ai_generated
+def test_report_update_adds_every_field() -> None:
+    """A count `Report.update()` left out would be lost between segments."""
+    names = [f.name for f in fields(Report)]
+    report = Report(**dict.fromkeys(names, 1))
+    report.update(Report(**dict.fromkeys(names, 2)))
+    assert report == Report(**dict.fromkeys(names, 3))
+
+
+@pytest.mark.ai_generated
+@pytest.mark.parametrize("readded", [0, 2])
+async def test_sync_assets_warns_of_readded_assets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    readded: int,
+) -> None:
+    """
+    Assets added again are logged at INFO each, so the one WARNING with their
+    count is all that tells of them -- also when the sync then fails.
+    """
+    report = Report(added=readded, registered=readded, readded=readded, failed=1)
+    monkeypatch.setattr(
+        "backups2datalad.syncer.async_assets", AsyncMock(return_value=report)
+    )
+    manager = Manager(
+        config=BackupConfig(backup_root=tmp_path), gh=None, log=plog, token="token"
+    )
+    syncer = Syncer(
+        manager=manager,
+        dandiset=MagicMock(),
+        ds=MagicMock(),
+        tracker=MagicMock(spec=AssetTracker),
+        error_on_change=False,
+    )
+    with caplog.at_level(logging.WARNING, logger="backups2datalad"):
+        with pytest.raises(RuntimeError, match="1 asset failed to download"):
+            await syncer.sync_assets([])
+    expected = (
+        "2 assets recorded in .dandi/assets.json had no file in the backup"
+        " and had to be added again"
+    )
+    warnings = [r.getMessage() for r in caplog.records]
+    assert warnings == ([expected] if readded else [])
 
 
 async def run_process_blob(

@@ -144,9 +144,11 @@ class Syncer:
             # One line for the lot (each has its own at INFO).  Either an
             # earlier run recorded files it did not get committed (#72,
             # #153), or it ran under an asset filter that left them out.
+            # Counted before the attempt: one that failed is in the error
+            # `check()` raises next.
             self.log.warning(
                 "%s recorded in .dandi/assets.json had no file in the"
-                " backup; added again",
+                " backup and had to be added again",
                 quantify(report.readded, "asset"),
             )
         report.check()

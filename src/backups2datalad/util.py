@@ -103,6 +103,16 @@ class AssetTracker:
     def finish_asset(self, asset_path: str) -> None:
         self.asset_metadata[asset_path] = self.in_progress.pop(asset_path)
 
+    def fail_asset(self, asset_path: str) -> None:
+        """
+        Record that the asset could not be added.  It is then not in the
+        backup -- a file it was to replace has been removed by now -- so drop
+        the metadata of its previous version as well, lest assets.json list
+        an asset the backup lacks.
+        """
+        self.in_progress.pop(asset_path, None)
+        self.asset_metadata.pop(asset_path, None)
+
     def mark_future(self, asset: RemoteAsset) -> None:
         self.future_assets.add(asset.path)
 

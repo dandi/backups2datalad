@@ -92,7 +92,9 @@ class Report:
     def check(self) -> None:
         errors: list[str] = []
         if self.failed:
-            errors.append(f"{quantify(self.failed, 'asset')} failed to download")
+            errors.append(
+                f"{quantify(self.failed, 'asset')} failed to download or register"
+            )
         if self.hash_mismatches:
             errors.append(
                 f"{quantify(self.hash_mismatches, 'asset')} had the wrong hash"
@@ -304,7 +306,7 @@ class Downloader:
             blob.log.info("Syncing")
             dest.parent.mkdir(parents=True, exist_ok=True)
             to_update = False
-            if not (dest.exists() or dest.is_symlink()):
+            if not os.path.lexists(dest):
                 blob.log.info("Not in dataset; will add")
                 to_update = True
                 self.report.added += 1
@@ -343,9 +345,9 @@ class Downloader:
                         blob.sha256_digest,
                     )
                     if not await self.annex.from_key(key, blob.path):
-                        # Logged there.  No `finish_asset()`: the asset is
-                        # not in the backup, so assets.json must not say so,
-                        # or it would never be tried again.
+                        # Logged there.  The asset is not in the backup, so
+                        # assets.json must not say it is.
+                        self.tracker.fail_asset(blob.path)
                         self.report.failed += 1
                         return
                     if not self.embargoed:
@@ -535,6 +537,7 @@ class Downloader:
                     )
                     self.need_add.append(data["file"])
                 else:
+                    self.tracker.fail_asset(data["file"])
                     self.report.failed += 1
             else:
                 path = data["file"]
