@@ -53,13 +53,16 @@ def git(repo: Path, *args: str) -> str:
 
 @pytest.mark.ai_generated
 @pytest.mark.parametrize("case", ["new", "modified", "unchanged"])
+@pytest.mark.parametrize("registered", [False, True])
 async def test_process_blob_removes_only_replaced_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, registered: bool
 ) -> None:
     """
     A new asset is registered without a `git rm` before it, a modified one
     with one, and an unchanged one is left alone -- in a real git-annex
-    repository, so that the resulting index is checked too.
+    repository, so that the resulting index is checked too.  The file that is
+    there has its content or, ``registered``, is but a link to its key, as
+    `process_blob()` leaves a binary asset.
     """
     repo = tmp_path / "ds"
     repo.mkdir()
@@ -70,7 +73,13 @@ async def test_process_blob_removes_only_replaced_files(
     content = b"new content\n"
     if case != "new":
         (repo / path).parent.mkdir(parents=True)
-        (repo / path).write_bytes(content if case == "unchanged" else b"old content\n")
+        was = content if case == "unchanged" else b"old content\n"
+        if registered:
+            key = f"SHA256E-s{len(was)}--{hashlib.sha256(was).hexdigest()}.nwb"
+            git(repo, "annex", "fromkey", "--force", "--", key, path)
+            assert (repo / path).is_symlink() and not (repo / path).exists()
+        else:
+            (repo / path).write_bytes(was)
     git(repo, "annex", "add", "-q", "--", ".")
     git(repo, "commit", "-q", "-m", "Initial")
 

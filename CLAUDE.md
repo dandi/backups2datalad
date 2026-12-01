@@ -261,8 +261,11 @@ that hit them, and then sit on a mirror that looks current until the
 Dandiset is next modified -- so a failed asset is not retried till then, or
 `--mode force`.  (If that run registered and downloaded nothing, the state
 file is left staged instead, and every later run refuses the dirty mirror
-until `git reset --hard`.)  Not writing the state until the sync is complete
-would close all of that.  For the rest there is
+until `git reset --hard`.)  And `--mode verify` of a mirror that looks
+current blames the server for an asset that failed -- "changed/added but
+draft timestamp was not updated" -- as assets.json does not have it.  Not
+writing the state until the sync is complete would close all of that.  For
+the rest there is
 `tools/find-INVISIBLE-changed.sh` on drogon, a fleet-wide sweep
 (`git diff-index --cached --quiet HEAD` per mirror, ~12 s for all of them).
 
@@ -409,7 +412,9 @@ unstaged (Git's `fatal: Unable to create '.../index.lock'` goes to stderr),
 yet git-annex has already reported success for each file and still exits 0,
 so nothing we parse notices (#72).  A process that pauses for over five
 minutes between two additions can thus lose what it queued before the pause,
-and that addition, and stage the rest.  Our `git rm`
+and that addition, and stage the rest.  (A process without `--jobs`, as
+`fromkey`, whose first addition comes over five minutes after it started
+flushes, and can lose, that one alone.)  Our `git rm`
 (`AsyncDataset.remove()`) is retried when it finds the lock taken
 (`_retry_on_git_lock()`); git-annex's flush is not.  So any Git command of
 ours that takes the lock during the asset loop -- even one that ends up
@@ -427,8 +432,8 @@ The files such a lost batch leaves behind are untracked, but their metadata
 is in `.dandi/assets.json` already -- `finish_asset()` runs on git-annex's
 report of success -- and is committed along with the files that did make it,
 before `commit()` raises "still dirty after committing" (with nothing staged
-at all, `git commit` itself fails).  The untracked files are good: `git add`
-and commit them rather than clean them away.
+at all, `git commit` itself fails).  The untracked files are good: `git
+annex add` and commit them rather than clean them away.
 
 ## Assets Recorded but Not in the Backup
 
@@ -464,7 +469,9 @@ before it -- and nothing was committed for 19 hours after, while assets kept
 arriving.  That fits a lost flush and a mirror left dirty until cleaned by
 hand, not a failed `fromkey`.  What held the lock is not known (the `git rm`
 of two logs being replaced at that moment is the likely candidate), nor what
-the run was waiting for.  Hence:
+the run was waiting for, nor how just the one text file came to be lost with
+them (`addurl` runs with `--jobs`, and in tests lost several files of its
+queue or none).  Hence:
 
 - `process_blob()` adds a blob again if its metadata is unchanged but its
   file is missing (`os.path.lexists()`: nearly every file of a mirror is a
@@ -482,12 +489,13 @@ the run was waiting for.  Hence:
   committed the server's timestamp already (`async_assets()` does, when it
   registers or downloads anything), so that a plain rerun skips the Dandiset
   as not modified (see "Dirty Mirrors"); and `git reset --hard` first if it
-  staged the state file or `prune_deleted()`'s deletions, which the next run
-  would refuse as a dirty mirror.
-- A failed `fromkey` (a name over 255 bytes, say) now fails the run, as a
-  failed download does, where it used to pass unnoticed -- and leaves the
-  mirror as "Dirty Mirrors" describes: looking current, or with the state
-  file staged.
+  left anything staged (the state file, `dandiset.yaml`, `prune_deleted()`'s
+  deletions), which the next run would refuse as a dirty mirror.
+- A failed `fromkey` (the path taken by an ignored file, say) now fails the
+  run, as a failed download does, where it used to pass unnoticed -- and
+  leaves the mirror as "Dirty Mirrors" describes: looking current, or with
+  the state file staged.  (A name over 255 bytes fails that way too now,
+  where `Path.exists()` used to raise `OSError` and abort the sync.)
 
 To find such assets without syncing, compare the paths in a mirror's
 `.dandi/assets.json` with `git ls-tree -r -z --name-only HEAD` (Zarrs are
