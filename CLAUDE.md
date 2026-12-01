@@ -503,8 +503,13 @@ it per lost flush; a worker with nothing queued did not flush at all).  Nor
 is it known what the run was waiting for.  Hence:
 
 - `process_blob()` adds a blob again if its metadata is unchanged but its
-  file is missing (`os.path.lexists()`: nearly every file of a mirror is a
-  link to a key whose content is not there) and the asset filter admits it.
+  file is missing and the asset filter admits it.  Whether it is missing is
+  asked of `AssetTracker.was_in_backup()`, i.e. of the walk of the mirror
+  that `from_dataset()` makes for every sync anyway, so that an unchanged
+  asset costs no further look at the filesystem (a `stat` per file added a
+  third to the 2.5 s that walk takes for 100k files).  Only a path the walk
+  did not find is looked at, with `os.path.lexists()`: nearly every file of
+  a mirror is a link to a key whose content is not there.
   Each is logged at INFO and counted in `Report.readded`, for one WARNING
   from `Syncer.sync_assets()`.  A Dandiset not modified since is not synced,
   so its mirror stays incomplete until it is, or until `--mode force`.

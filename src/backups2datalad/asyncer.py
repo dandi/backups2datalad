@@ -275,9 +275,16 @@ class Downloader:
             # is in assets.json all the same -- as is one an earlier run's
             # asset filter left out.  Skipping it here meant it was never
             # fetched again; and once the server deleted it, its metadata
-            # failed the sync as garbage (#153).  `lexists()`, as nearly
-            # every file is a link to a key whose content is not here.
-            missing = md_diff is None and not os.path.lexists(dest)
+            # failed the sync as garbage (#153).  The tracker is asked
+            # first, which knows of each file from its walk of the backup and
+            # so costs an unchanged asset no look at the filesystem; only a
+            # path it did not find is looked at (`lexists()`, as nearly every
+            # file is a link to a key whose content is not here).
+            missing = (
+                md_diff is None
+                and not self.tracker.was_in_backup(blob.path)
+                and not os.path.lexists(dest)
+            )
             if md_diff is None and not missing:
                 blob.log.debug("metadata unchanged; not taking any further action")
                 self.tracker.finish_asset(blob.path)

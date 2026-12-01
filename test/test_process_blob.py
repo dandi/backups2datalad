@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,7 +41,7 @@ from backups2datalad.config import BackupConfig
 from backups2datalad.logging import log as plog
 from backups2datalad.manager import Manager
 from backups2datalad.syncer import Syncer
-from backups2datalad.util import AssetTracker, UnexpectedChangeError
+from backups2datalad.util import AssetTracker, UnexpectedChangeError, dataset_files
 
 pytestmark = pytest.mark.anyio
 
@@ -103,7 +104,7 @@ async def test_process_blob_removes_only_replaced_files(
 
 @pytest.mark.ai_generated
 @pytest.mark.parametrize(
-    "case", ["present", "registered", "missing", "filtered", "verify"]
+    "case", ["present", "registered", "unlisted", "missing", "filtered", "verify"]
 )
 async def test_process_blob_unchanged_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
@@ -114,6 +115,10 @@ async def test_process_blob_unchanged_metadata(
     whose content is not here, as nearly every file of a mirror is -- or if
     the asset filter excludes it; but it is added again if the file is
     missing (#153), which verify mode reports as an incomplete backup.
+
+    That its file is there is taken from the tracker's walk of the backup,
+    with no look at the filesystem, which is for a path the walk did not
+    find ("unlisted").
     """
     repo = tmp_path / "ds"
     repo.mkdir()
@@ -122,7 +127,7 @@ async def test_process_blob_unchanged_metadata(
     (repo / ".gitattributes").write_text("* annex.largefiles=anything\n")
     path = obscure_asset_path("data.nwb")
     content = b"content\n"
-    if case == "present":
+    if case in ("present", "unlisted"):
         (repo / path).parent.mkdir(parents=True)
         (repo / path).write_bytes(content)
     elif case == "registered":
@@ -152,6 +157,14 @@ async def test_process_blob_unchanged_metadata(
         assert git(repo, "status", "--porcelain", "-z") == ""
         return
     tracker = MagicMock(spec=AssetTracker)
+    looked_at: list[str] = []
+    real_lexists = os.path.lexists
+
+    def spy_lexists(p: str | Path) -> bool:
+        looked_at.append(str(p))
+        return real_lexists(p)
+
+    monkeypatch.setattr(os.path, "lexists", spy_lexists)
     removed, report = await run_process_blob(
         repo,
         path,
@@ -161,10 +174,13 @@ async def test_process_blob_unchanged_metadata(
         config=config,
         tracker=tracker,
         # A file that is there is nothing for verify to report
-        error_on_change=case in ("present", "registered"),
+        error_on_change=case in ("present", "registered", "unlisted"),
+        found=frozenset() if case == "unlisted" else None,
     )
+    monkeypatch.undo()
     assert removed == []
     tracker.finish_asset.assert_called_once_with(path)
+    assert (str(repo / path) in looked_at) == (case in ("unlisted", "missing"))
     status = git(repo, "status", "--porcelain", "-z")
     assert status == (f"A  {path}\0" if case == "missing" else "")
     assert (report.readded, report.added, report.registered, report.failed) == (
@@ -412,6 +428,9 @@ async def test_dump_asset_metadata_garbage(tmp_path: Path, gc_assets: bool) -> N
     # As the asset loop leaves things for an asset the server still lists
     tracker.remote_assets.add(kept)
     tracker.local_assets.discard(kept)
+    # What was found when the sync started is not forgotten along the way
+    assert tracker.was_in_backup(kept)
+    assert not tracker.was_in_backup(gone)
     dandiset = MagicMock()
     dandiset.identifier = "000001"
     dandiset.version_id = "draft"
@@ -457,13 +476,17 @@ async def run_process_blob(
     error_on_change: bool = False,
     from_key: AsyncMock | None = None,
     register_url: AsyncMock | None = None,
+    found: frozenset[str] | None = None,
 ) -> tuple[list[str], Report]:
     """
     Run `process_blob()` on a binary asset at ``path`` with ``content``, the
     tracker reporting ``md_diff`` for its metadata, and return the paths it
     ran `git rm` on and its report.  ``from_key`` stands in for
-    `AsyncAnnex.from_key()`.
+    `AsyncAnnex.from_key()`.  The tracker knows of the files ``found``, by
+    default of those in ``repo`` now, as `AssetTracker.from_dataset()` would.
     """
+    if found is None:
+        found = frozenset(dataset_files(repo))
     ds = AsyncDataset(repo)
     real_remove = ds.remove
     removed: list[str] = []
@@ -476,6 +499,7 @@ async def run_process_blob(
     if tracker is None:
         tracker = MagicMock(spec=AssetTracker)
     tracker.register_asset.return_value = md_diff
+    tracker.was_in_backup.side_effect = found.__contains__
     blob = MagicMock(spec=BlobBackup)
     blob.path = path
     blob.asset = MagicMock(

@@ -51,6 +51,12 @@ class AssetTracker:
     future_assets: set[str] = field(init=False, default_factory=set)
     #: Paths of assets fetched from the remote server
     remote_assets: set[str] = field(init=False, default_factory=set)
+    #: Paths of files found when the syncing started; unlike `local_assets`,
+    #: never shrunk
+    found_at_start: frozenset[str] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.found_at_start = frozenset(self.local_assets)
 
     @classmethod
     def from_dataset(cls, dspath: Path) -> AssetTracker:
@@ -99,6 +105,14 @@ class AssetTracker:
             adict["modified"] != self.asset_metadata.get(asset.path, {}).get("modified")
             or force == "assets-update"
         )
+
+    def was_in_backup(self, asset_path: str) -> bool:
+        """
+        Whether a file was at ``asset_path`` when the syncing started, going
+        by the walk of the backup that `from_dataset()` made then.  For asking
+        of each asset: it costs no look at the filesystem.
+        """
+        return asset_path in self.found_at_start
 
     def finish_asset(self, asset_path: str) -> None:
         self.asset_metadata[asset_path] = self.in_progress.pop(asset_path)
