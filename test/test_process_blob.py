@@ -376,7 +376,13 @@ async def test_sync_assets_warns_of_readded_assets(
         "2 assets recorded in .dandi/assets.json had no file in the backup"
         " and had to be added again"
     )
-    warnings = [r.getMessage() for r in caplog.records]
+    # Not all of `caplog.records`: with the root logger at DEBUG, as the full
+    # suite leaves it, asyncio's "Using selector: ..." is among them.
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name.startswith("backups2datalad") and r.levelno >= logging.WARNING
+    ]
     assert warnings == ([expected] if readded else [])
 
 
