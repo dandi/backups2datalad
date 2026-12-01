@@ -51,6 +51,7 @@ from .consts import (
     GITHUB_CREATE_TIMEOUT,
     GITHUB_SERVER_ERROR_WAITS,
     MAX_POINTER_SIZE,
+    STAGING_RETRY_DELAYS,
 )
 from .logging import log
 from .procedures import PROCEDURES_DIR
@@ -670,9 +671,112 @@ class AsyncDataset:
                 raise
 
     async def add(self, path: str) -> None:
-        # `path` must be relative to the root of the dataset.  git-annex takes
-        # it literally, but would take a leading "-" for an option.
-        await self.call_annex("add", "--", path)
+        """
+        `git annex add` ``path``, which must be relative to the root of the
+        dataset, and see that it got staged.
+
+        git-annex updates the index when it exits and ignores how that went:
+        with `.git/index.lock` taken at that moment the file is left as it
+        was, and git-annex still exits 0 (#72).  So ask Git, and try again.
+        """
+        delays = iter(STAGING_RETRY_DELAYS)
+        while True:
+            # git-annex takes the path literally, but would take a leading
+            # "-" for an option.
+            await self.call_annex("add", "--", path)
+            if not await self.get_unstaged([path]):
+                return
+            try:
+                delay = next(delays)
+            except StopIteration:
+                raise RuntimeError(
+                    f"{self.path}: `git annex add` left {path!r} unstaged"
+                    f" {len(STAGING_RETRY_DELAYS) + 1} times over"
+                )
+            log.warning(
+                "%s: `git annex add` left %r unstaged (index locked?);"
+                " retrying in %d seconds",
+                self.path,
+                path,
+                delay,
+            )
+            await anyio.sleep(delay)
+
+    async def get_unstaged(self, paths: Sequence[str] = ()) -> list[str]:
+        """
+        Return the paths, of ``paths`` or of the whole dataset, that are
+        untracked or differ from what is staged of them
+        """
+        out = await self.read_git(
+            "--literal-pathspecs",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "--",
+            *paths,
+            strip=False,
+        )
+        # "XY path\0": Y is the working tree's state against the index, and
+        # "??" an untracked file.  A staged rename or copy is followed by an
+        # entry of its own for the path it came from.
+        unstaged = []
+        source_follows = False
+        for entry in out.split("\0"):
+            if source_follows or not entry:
+                source_follows = False
+                continue
+            xy, path = entry[:2], entry[3:]
+            source_follows = xy[0] in "RC"
+            if xy == "??" or xy[1] != " ":
+                unstaged.append(path)
+        return unstaged
+
+    async def stage(self, paths: Iterable[str]) -> None:
+        """
+        `git add` ``paths``, which must be relative to the root of the
+        dataset, trying again while the index is locked
+        """
+        pathlist = list(paths)
+        if not pathlist:
+            return
+
+        async def _do_stage() -> None:
+            with tempfile.NamedTemporaryFile(mode="w") as fp:
+                for p in pathlist:
+                    print(p, end="\0", file=fp)
+                fp.flush()
+                # `--literal-pathspecs`: see `remove()`
+                await self.call_git(
+                    "--literal-pathspecs",
+                    "add",
+                    f"--pathspec-from-file={fp.name}",
+                    "--pathspec-file-nul",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+
+        async with self.lock:
+            await self._retry_on_git_lock(
+                f"stage {quantify(len(pathlist), 'file')}", _do_stage
+            )
+
+    async def get_asset_files(self) -> set[str]:
+        """
+        Return the paths of the files in the index, less our own metadata
+        files: the assets backed up, Zarrs (submodules) included.  This reads
+        the index only, where a walk of the working tree would `stat` every
+        file -- and with the dataset clean, as a sync requires it to be, the
+        two agree.
+        """
+        return {
+            p
+            async for p in stream_null_command(
+                "git", *GIT_OPTIONS, "ls-files", "-z", cwd=self.pathobj, check=True
+            )
+            if not is_meta_file(p, dandiset=True)
+        }
 
     async def remove(self, path: str) -> None:
         # `path` must be relative to the root of the dataset

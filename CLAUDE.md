@@ -406,6 +406,42 @@ writing nothing -- can cost git-annex a batch of files:
   than closing it: replaced files still take the lock, and `fromkey` and
   `addurl` take it themselves.
 
+## Commits Agree with `assets.json`
+
+A commit of a Dandiset's mirror must not record in `.dandi/assets.json` an
+asset whose file it lacks.  With its metadata unchanged, such an asset is
+"nothing to do" on every later sync; and once the archive deletes it, its
+metadata fails the sync as garbage (#153).  Such commits were made whenever
+git-annex lost an index update (above): 000571's `131edcc928` (2025-06,
+"54842 files added" with 7275 in its diff) and `485764ef11` (2026-10: 177011
+and 53671), 001697's `5cbec500` (2026-11: 113 and 105).  Three things keep
+that from happening, none of them a look at each file:
+
+- `AsyncDataset.add()` -- `git annex add`, which stages our own metadata
+  files -- asks Git whether the file got staged, and tries again
+  (`STAGING_RETRY_DELAYS`) if not: git-annex exits 0 either way.
+- `stage_recorded_assets()` (`asyncer.py`), called before each commit of a
+  sync, compares the paths recorded as backed up with the index
+  (`AsyncDataset.get_asset_files()`, one `git ls-files`).  Those not in the
+  index but in the working tree, which is what a lost update leaves, are
+  `git add`ed with a WARNING (`AsyncDataset.stage()`, which waits out a lock
+  on the index as `remove()` does).  If any is then still not in the index,
+  no commit is made and the sync fails.
+- `AssetTracker.drop_orphans()`, called when the record is loaded, drops the
+  metadata of assets that are not in the index, with a WARNING.  A mirror
+  already holding such records thus gets those assets added again like new
+  ones, and forgets the ones the archive has deleted since, with no garbage
+  error.  `--mode verify` reports them as an incomplete backup instead, and
+  repairs nothing.
+
+The same listing replaced the walk of the working tree (`dataset_files()`,
+there since the first version of the script) that told `AssetTracker` which
+files the mirror has: 55 ms instead of 2.3 s for 100k files, and the same
+answer on a clean mirror, which a sync requires.
+
+An asset filter exempts the assets it leaves out from the last two: a
+filtered run records their metadata without their files.
+
 ## Asset Paths on Command Lines
 
 Asset paths come from the archive and are passed to Git and git-annex as they

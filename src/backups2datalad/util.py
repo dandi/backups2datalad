@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -19,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 from dandi.consts import dandiset_metadata_file
 from dandi.dandiset import Dandiset
 from dandi.utils import yaml_dump, yaml_load
-from datalad.api import Dataset
 from datalad.support.json_py import dump
 from humanize import naturalsize
 
@@ -36,7 +34,8 @@ if TYPE_CHECKING:
 class AssetTracker:
     #: The path to the .dandi/assets.json file that this instance manages
     filepath: Path
-    #: Paths of files found when the syncing started, minus the paths for any
+    #: Paths of the backup's asset files when the syncing started (those in
+    #: its index: `AsyncDataset.get_asset_files()`), minus the paths for any
     #: assets downloaded during syncing
     local_assets: set[str]
     #: Metadata for assets currently being downloaded, as a mapping from asset
@@ -53,9 +52,8 @@ class AssetTracker:
     remote_assets: set[str] = field(init=False, default_factory=set)
 
     @classmethod
-    def from_dataset(cls, dspath: Path) -> AssetTracker:
+    def from_dataset(cls, dspath: Path, local_assets: set[str]) -> AssetTracker:
         filepath = dspath / ".dandi" / "assets.json"
-        local_assets = set(dataset_files(dspath))
         asset_metadata: dict[str, dict] = {}
         try:
             with filepath.open() as fp:
@@ -100,6 +98,31 @@ class AssetTracker:
             or force == "assets-update"
         )
 
+    def drop_orphans(self, config: BackupConfig) -> list[str]:
+        """
+        Remove, and return, the metadata of assets that have no file in the
+        backup -- which a commit must not have recorded, but some did (#72,
+        #153).  An asset still in the archive is then added again like a new
+        one.  To be called before any asset is registered.
+        """
+        orphans = sorted(
+            p
+            for p in self.asset_metadata
+            if p not in self.local_assets and config.match_asset(p)
+        )
+        for p in orphans:
+            del self.asset_metadata[p]
+        return orphans
+
+    def get_unstaged(self, index: set[str], config: BackupConfig) -> list[str]:
+        """
+        Return the paths of the assets recorded as backed up that ``index``,
+        the paths in the backup's index, lacks
+        """
+        return sorted(
+            p for p in self.asset_metadata if p not in index and config.match_asset(p)
+        )
+
     def finish_asset(self, asset_path: str) -> None:
         self.asset_metadata[asset_path] = self.in_progress.pop(asset_path)
 
@@ -140,27 +163,6 @@ def custom_commit_env(dt: datetime | None) -> dict[str, str]:
         env["GIT_AUTHOR_EMAIL"] = "info@dandiarchive.org"
         env["GIT_AUTHOR_DATE"] = str(dt)
     return env
-
-
-def dataset_files(dspath: Path) -> Iterator[str]:
-    files = deque(
-        p for p in dspath.iterdir() if not is_meta_file(p.name, dandiset=True)
-    )
-    while files:
-        p = files.popleft()
-        if p.is_file() or p.is_symlink():
-            yield str(p.relative_to(dspath))
-        elif p.is_dir():
-            if (p / ".git").exists():
-                # installed subdataset (or not even added/known yet)
-                yield str(p.relative_to(dspath))
-            else:
-                files.extend(p.iterdir())
-    # there could be uninstalled, such as .zarr/ subdatasets, report them as well
-    for p in Dataset(dspath).subdatasets(
-        result_xfm="relpaths", state="absent", result_renderer=None
-    ):
-        yield str(p)
 
 
 def is_interactive() -> bool:

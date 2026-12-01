@@ -27,7 +27,7 @@ from packaging.version import Version as PkgVersion
 from .adandi import AsyncDandiClient, RemoteDandiset, RemoteZarrAsset
 from .adataset import AssetsState, AsyncDataset
 from .aioutil import aruncmd, pool_amap
-from .asyncer import fetch_stable_assets
+from .asyncer import abbreviate_paths, fetch_stable_assets, stage_recorded_assets
 from .config import BackupConfig, Mode
 from .consts import DEFAULT_BRANCH, GIT_OPTIONS
 from .logging import PrefixedLogger, log, quiet_filter
@@ -36,6 +36,7 @@ from .syncer import Syncer
 from .util import (
     AssetTracker,
     MirrorMissingError,
+    UnexpectedChangeError,
     assets_eq,
     custom_commit_env,
     describe_failed_dandisets,
@@ -337,7 +338,31 @@ class DandiDatasetter(AsyncResource):
         if await ds.fix_github_remote_url_for_embargo():
             manager.log.info("Fixed GitHub remote URL to match embargo status")
 
-        tracker = await anyio.to_thread.run_sync(AssetTracker.from_dataset, ds.pathobj)
+        # From the index, not from a walk of the working tree: the mirror was
+        # just found clean, so the two agree, and the index is one read.
+        tracker = await anyio.to_thread.run_sync(
+            AssetTracker.from_dataset, ds.pathobj, await ds.get_asset_files()
+        )
+        # A commit of ours is not to record an asset the mirror lacks, but
+        # earlier ones did (#72, #153).  Forget such records, so that what is
+        # still in the archive is added again -- or, verifying, report them.
+        if orphans := tracker.drop_orphans(manager.config):
+            if error_on_change:
+                raise UnexpectedChangeError(
+                    f"Dandiset {dandiset.identifier}:"
+                    f" {quantify(len(orphans), 'asset')} recorded in"
+                    " .dandi/assets.json but missing from the backup:"
+                    f" {abbreviate_paths(orphans)}; the backup is incomplete."
+                    "  Repair it with `update-from-backup --mode force"
+                    f" {dandiset.identifier}`"
+                )
+            manager.log.warning(
+                "%s recorded in .dandi/assets.json but missing from the"
+                " backup (%s); dropped from the record, and those still in"
+                " the archive will be added again",
+                quantify(len(orphans), "asset"),
+                abbreviate_paths(orphans),
+            )
         syncer = Syncer(
             manager=manager,
             dandiset=dandiset,
@@ -367,6 +392,7 @@ class DandiDatasetter(AsyncResource):
             await syncer.dump_asset_metadata()
         manager.log.debug("Checking whether repository is dirty ...")
         if await ds.is_dirty():
+            await stage_recorded_assets(ds, tracker, manager.config, manager.log)
             manager.log.info("Committing changes")
             await ds.commit(
                 message=syncer.get_commit_message(),

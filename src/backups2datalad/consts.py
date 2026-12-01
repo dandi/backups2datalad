@@ -73,3 +73,8 @@ GITHUB_CREATE_TIMEOUT = 120
 # raised.  Such a failure may have created the repository after all, which
 # the retry adopts (`existing="reconfigure"`).
 GITHUB_SERVER_ERROR_WAITS = (10, 30, 90)
+
+#: Seconds to wait before each further attempt at staging a file that
+#: `git annex add` left unstaged, which it does without a word if
+#: `.git/index.lock` is taken when it updates the index
+STAGING_RETRY_DELAYS = (1, 2, 6, 15, 36)
