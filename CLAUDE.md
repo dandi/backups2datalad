@@ -427,9 +427,15 @@ flushes, and can lose, that one alone.)  In git-annex's source (read in
 - `Git/UpdateIndex.hs` (`withUpdateIndex`) runs `git update-index -z
   --index-info` and discards its exit status (`void $ checkSuccessProcess`),
   after which `Git.Queue.flush` returns an empty queue.
-- `Annex/Queue.hs` (`flush'`) takes a lock file so that only one git-annex
-  queue is flushed at a time: a flush does not lose to another git-annex
-  process's, only to some other Git command.
+- `Annex/Queue.hs` (`flush'`) takes a lock file (`.git/annex/gitqueue.lck`)
+  for the flush of a full queue and the one at exit, so those do not lose to
+  one another.  The flush on the time limit is not among them:
+  `Git.Queue.updateQueue` calls `Git.Queue.flush` itself.  So a timed flush
+  can lose to, or defeat, any other flush: another process's, or another
+  worker's of the same `addurl --jobs`, each of which has its own queue
+  (`Annex/Concurrent.hs`).  `addurl --batch --with-files --jobs 5` alone in
+  a repository, given 20 files, a 305 s pause and 20 more, left 23 of the 40
+  untracked (10 `index.lock` errors, exit 0); with `--jobs 1`, none.
 
 Our `git rm` (`AsyncDataset.remove()`) is retried when it finds the lock taken
 (`_retry_on_git_lock()`); git-annex's flush is not.  So any Git command of
@@ -482,13 +488,15 @@ garbage a week later, when their jobs were deleted.  The mirror's `git-annex`
 branch has that run registering URLs at 05:48:54-55 UTC and then not until
 06:05:15 -- a pause after which the next addition flushes what was queued
 before it -- and nothing was committed for 19 hours after, while assets kept
-arriving.  That fits a lost flush and a mirror left dirty until cleaned by
-hand, not a failed `fromkey`.  What held the lock is not known (not another
-git-annex process's flush, as above; the `git rm` of two logs being replaced
-at that moment is the likely candidate), nor what
-the run was waiting for, nor how just the one text file came to be lost with
-them (`addurl` runs with `--jobs`, and in tests lost several files of its
-queue or none).  Hence:
+arriving.  The run's log (`2026.11.22.05.00.11Z.log`) has 001697 fail "still
+dirty after committing", and no `git rm` of ours finding the lock taken.  So:
+a lost flush, not a failed `fromkey`, and a mirror then refused as dirty
+until cleaned by hand.  What held the lock is not known.  After such a pause
+the next addition of `fromkey` and of each `addurl` worker all flush, none
+under git-annex's lock file (above), so they can lose to one another -- which
+would account for the one text file too; the `git rm` of two logs being
+replaced at that moment is another candidate.  Nor is it known what the run
+was waiting for.  Hence:
 
 - `process_blob()` adds a blob again if its metadata is unchanged but its
   file is missing (`os.path.lexists()`: nearly every file of a mirror is a
