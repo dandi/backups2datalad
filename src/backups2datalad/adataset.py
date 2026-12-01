@@ -87,8 +87,14 @@ class GitHubServerError(RuntimeError):
 class AsyncDataset:
     ds: Dataset = field(init=False)
     dirpath: InitVar[str | Path]
+    #: Taken by whoever may write the index of a Dandiset's mirror while its
+    #: assets are synced: a `git rm` of ours (`remove()`), `addurl` with
+    #: downloads in progress and each `fromkey` request (`asyncer.py`).  A
+    #: semaphore, not a lock, as `addurl`'s is taken and released by
+    #: different tasks; ``max_value``, so that a release too many, which
+    #: would let two of them in at once, raises instead.
     lock: anyio.Semaphore = field(
-        init=False, default_factory=lambda: anyio.Semaphore(1)
+        init=False, default_factory=lambda: anyio.Semaphore(1, max_value=1)
     )
 
     def __post_init__(self, dirpath: str | Path) -> None:

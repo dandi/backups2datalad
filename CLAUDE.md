@@ -402,9 +402,41 @@ writing nothing -- can cost git-annex a batch of files:
   being replaced, never for a new one.  It used to run one per new file, each
   taking the lock and reading the whole index (~0.2 s at 177k entries) with
   nothing to remove: 000571's 177k new files took 15.5 h of it (#62), and the
-  run ended "still dirty after committing".  This narrows the window rather
-  than closing it: replaced files still take the lock, and `fromkey` and
-  `addurl` take it themselves.
+  run ended "still dirty after committing".
+- A `git rm` of ours and git-annex's additions exclude each other through
+  `AsyncDataset.lock`.  `remove()` holds it for its `git rm`;
+  `feed_addurl()` takes it when a first download is sent off and
+  `pop_in_progress()` releases it when none is in progress any more; and
+  `process_blob()` holds it for each `fromkey` request.  That last one was
+  missing.  Besides when its queue is full and when it exits, git-annex
+  flushes on an addition made more than five minutes after the previous one
+  (`Git/Queue.hs`: `defaultTimelimit`, `updateQueue`), and does so before it
+  answers.  A `fromkey` addition made after a pause could thus flush right
+  into a `git rm` of a file being replaced, or into a flush of `addurl`'s:
+  git-annex's own lock file (`.git/annex/gitqueue.lck`, `Annex/Queue.hs`)
+  keeps full-queue and exit flushes apart, but not timed ones.  The price is
+  that registrations wait while downloads are in progress, and the other way
+  round, where they used to overlap: the two take the sum of their times,
+  not the longer of them.
+- Should `addurl` exit without answering for a download, `read_addurl()`
+  counts it as failed and releases the lock; left taken, everything above
+  would wait on it for good.
+
+What that leaves:
+
+- `addurl`'s own workers (`--jobs`), each with a queue of its own, which
+  after a pause of over five minutes in its downloads flush at once and can
+  lose to one another, whatever we lock: `addurl --batch --with-files --jobs
+  5` alone in a repository, given 20 files, a 305 s pause and 20 more, left
+  23 of the 40 untracked (exit 0); with `--jobs 1`, none.  Downloads now
+  wait for the registrations queued before them, which can lengthen such a
+  pause.
+- The flushes at exit, when nothing of ours writes the mirror's index.
+- Git commands of other processes: a `git status` in a shell takes
+  `index.lock` too.
+
+Zarr syncs do their `git rm` and their `fromkey` calls one after the other
+in a single task.
 
 ## Asset Paths on Command Lines
 
