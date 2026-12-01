@@ -492,11 +492,15 @@ arriving.  The run's log (`2026.11.22.05.00.11Z.log`) has 001697 fail "still
 dirty after committing", and no `git rm` of ours finding the lock taken.  So:
 a lost flush, not a failed `fromkey`, and a mirror then refused as dirty
 until cleaned by hand.  What held the lock is not known.  After such a pause
-the next addition of `fromkey` and of each `addurl` worker all flush, none
-under git-annex's lock file (above), so they can lose to one another -- which
-would account for the one text file too; the `git rm` of two logs being
-replaced at that moment is another candidate.  Nor is it known what the run
-was waiting for.  Hence:
+the next addition of `fromkey`, and of each `addurl` worker that added a file
+before it, all flush, none under git-annex's lock file (above), so they can
+lose to one another; the `git rm` of two logs being replaced at that moment
+is another candidate.  Neither explains the text file being the only one
+lost: `git rm` and downloads excluded each other already, and an `addurl`
+worker's timed flush takes with it what the worker queued before the pause
+(in tests: one file added after the pause and at least as many from before
+it per lost flush; a worker with nothing queued did not flush at all).  Nor
+is it known what the run was waiting for.  Hence:
 
 - `process_blob()` adds a blob again if its metadata is unchanged but its
   file is missing (`os.path.lexists()`: nearly every file of a mirror is a
