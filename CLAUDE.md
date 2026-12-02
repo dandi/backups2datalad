@@ -411,11 +411,18 @@ writing nothing -- can cost git-annex a batch of files:
 A commit of a Dandiset's mirror must not record in `.dandi/assets.json` an
 asset whose file it lacks.  With its metadata unchanged, such an asset is
 "nothing to do" on every later sync; and once the archive deletes it, its
-metadata fails the sync as garbage (#153).  Such commits were made whenever
-git-annex lost an index update (above): 000571's `131edcc928` (2025-06,
-"54842 files added" with 7275 in its diff) and `485764ef11` (2026-10: 177011
-and 53671), 001697's `5cbec500` (2026-11: 113 and 105).  Three things keep
-that from happening, none of them a look at each file:
+metadata fails the sync as garbage (#153).  Such commits were made: 000571's
+`131edcc928` (2025-06, "54842 files added" with 7275 in its diff) and
+`485764ef11` (2026-10: 177011 and 53671), 001697's `5cbec500` (2026-11: 113
+and 105).  A lost index update (above) leaves exactly that, and it is
+reproduced: with `.git/index.lock` in place, `git annex add`, `fromkey` and
+`addurl` (batch or not) report success, exit 0 and leave the file untracked
+(git-annex 10.20261113; `lose_fromkey()` in `test/test_consistent_commits.py`
+does it).  That this is what happened in those runs is seen for 000571 in
+2025-06 (#72 has Git's complaint about the lock) and inferred for the rest:
+the complaint goes to git-annex's stderr, which our log file does not have.
+Three things keep such a commit from being made, none of them a look at each
+file:
 
 - `AsyncDataset.add()` -- `git annex add`, which stages our own metadata
   files -- asks Git whether the file got staged, and tries again
