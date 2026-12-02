@@ -433,9 +433,12 @@ flushes, and can lose, that one alone.)  In git-annex's source (read in
   `Git.Queue.updateQueue` calls `Git.Queue.flush` itself.  So a timed flush
   can lose to, or defeat, any other flush: another process's, or another
   worker's of the same `addurl --jobs`, each of which has its own queue
-  (`Annex/Concurrent.hs`).  `addurl --batch --with-files --jobs 5` alone in
-  a repository, given 20 files, a 305 s pause and 20 more, left 23 of the 40
-  untracked (10 `index.lock` errors, exit 0); with `--jobs 1`, none.
+  (`Annex/Concurrent.hs`).  It is a race, and reproduced only for files
+  git-annex adds to Git (`annex.largefiles=nothing`), as it does our small
+  text assets: `addurl --batch --with-files --jobs 5` alone in a repository,
+  given 20 such files, a 305 s pause and 20 more, left 23, 32, 2 and 0 of the
+  40 untracked in four runs (10, 14, 1 and 0 `index.lock` errors, always exit
+  0); with `--jobs 1`, none in two runs; with files it annexes, none in three.
 
 Our `git rm` (`AsyncDataset.remove()`) is retried when it finds the lock taken
 (`_retry_on_git_lock()`); git-annex's flush is not.  So any Git command of
