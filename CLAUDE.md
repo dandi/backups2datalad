@@ -474,10 +474,11 @@ annex add` and commit them rather than clean them away.
   or the download): the old file is `git rm`ed by then, and the old metadata
   used to stay.  `AssetTracker.fail_asset()` now drops it.
 
-With its metadata unchanged (the first three), such an asset used to be
-"nothing to do" on every later sync.  And once the server deleted it, its
-metadata -- for a file neither on the server nor in the backup -- failed the
-sync in `dump_asset_metadata()` as garbage (#153).
+With its metadata unchanged, such an asset (of the first two kinds: the other
+two no longer arise) is "nothing to do" on every later sync, and nothing here
+fetches it again.  Once the server deletes it, its metadata -- for a file
+neither on the server nor in the backup -- fails the sync in
+`dump_asset_metadata()` as garbage (#153).
 
 001697's `5cbec500` (2026-11-22) says "113 files added" and adds 105.  The 8
 others are the first 7 new annexed assets of that run in creation order
@@ -500,36 +501,20 @@ lost: `git rm` and downloads excluded each other already, and an `addurl`
 worker's timed flush takes with it what the worker queued before the pause
 (in tests: one file added after the pause and at least as many from before
 it per lost flush; a worker with nothing queued did not flush at all).  Nor
-is it known what the run was waiting for.  Hence:
+is it known what the run was waiting for.
 
-- `process_blob()` adds a blob again if its metadata is unchanged but its
-  file is missing and the asset filter admits it.  Whether it is missing is
-  asked of `AssetTracker.was_in_backup()`, i.e. of the walk of the mirror
-  that `from_dataset()` makes for every sync anyway, so that an unchanged
-  asset costs no further look at the filesystem (a `stat` per file added a
-  third to the 2.5 s that walk takes for 100k files).  Only a path the walk
-  did not find is looked at, with `os.path.lexists()`: nearly every file of
-  a mirror is a link to a key whose content is not there.
-  Each is logged at INFO and counted in `Report.readded`, for one WARNING
-  from `Syncer.sync_assets()`.  A Dandiset not modified since is not synced,
-  so its mirror stays incomplete until it is, or until `--mode force`.
-- `--mode verify` reports such an asset as an incomplete backup, with that
-  repair, and repairs nothing -- also for a mirror once synced under an asset
-  filter.
-- None of this helps once the server has deleted the asset: nothing lists it
-  any more, and the garbage error is what is left.  Its remedy is
-  `update-from-backup --mode force --gc-assets <id>`, as the error says.
-  `--mode force`, because a run that got as far as that error may have
-  committed the server's timestamp already (`async_assets()` does, when it
-  registers or downloads anything), so that a plain rerun skips the Dandiset
-  as not modified (see "Dirty Mirrors"); and `git reset --hard` first if it
-  left anything staged (the state file, `dandiset.yaml`, `prune_deleted()`'s
-  deletions), which the next run would refuse as a dirty mirror.
+- The garbage error now gives its remedy, `update-from-backup --mode force
+  --gc-assets <id>`.  `--mode force`, because a run that got as far as that
+  error may have committed the server's timestamp already (`async_assets()`
+  does, when it registers or downloads anything), so that a plain rerun skips
+  the Dandiset as not modified (see "Dirty Mirrors"); and `git reset --hard`
+  first if it left anything staged (the state file, `dandiset.yaml`,
+  `prune_deleted()`'s deletions), which the next run would refuse as a dirty
+  mirror.
 - A failed `fromkey` (the path taken by an ignored file, say) now fails the
   run, as a failed download does, where it used to pass unnoticed -- and
   leaves the mirror as "Dirty Mirrors" describes: looking current, or with
-  the state file staged.  (A name over 255 bytes fails that way too now,
-  where `Path.exists()` used to raise `OSError` and abort the sync.)
+  the state file staged.
 
 To find such assets without syncing, compare the paths in a mirror's
 `.dandi/assets.json` with `git ls-tree -r -z --name-only HEAD` (Zarrs are

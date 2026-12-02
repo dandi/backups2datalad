@@ -161,8 +161,7 @@ Before running `backups2datalad`, the following setup must be performed:
         - `"force"` — always back up
 
         - `"verify"` — always back up, but error if there are any changes
-          without a change to the "modified" timestamp, or if the backup
-          lacks a file `assets.json` records
+          without a change to the "modified" timestamp
 
       This option can also be set via the `--mode` option of the
       `update-from-backup` subcommand, which overrides any value given in the

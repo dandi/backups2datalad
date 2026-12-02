@@ -7,10 +7,8 @@ files took 15.5 h of that (#62), and git-annex's own index updates, which are
 not retried, left files unstaged while we held the lock, so the sync failed
 "still dirty after committing" (#72).
 
-It also adds a file again whose metadata is unchanged but which is missing
-from the backup: such a file used to be skipped for good, until the server
-deleted it and its metadata failed the sync as garbage (#153).  And it does
-not record an asset `git annex fromkey` failed to add.
+It also does not record an asset that `git annex fromkey`, or the download,
+failed to add: recorded, such an asset passed for backed up (#153).
 """
 
 from __future__ import annotations
@@ -19,10 +17,7 @@ from dataclasses import fields
 from datetime import datetime, timezone
 import hashlib
 import json
-import logging
-import os
 from pathlib import Path
-import re
 import subprocess
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -41,7 +36,7 @@ from backups2datalad.config import BackupConfig
 from backups2datalad.logging import log as plog
 from backups2datalad.manager import Manager
 from backups2datalad.syncer import Syncer
-from backups2datalad.util import AssetTracker, UnexpectedChangeError, dataset_files
+from backups2datalad.util import AssetTracker, UnexpectedChangeError
 
 pytestmark = pytest.mark.anyio
 
@@ -95,98 +90,6 @@ async def test_process_blob_removes_only_replaced_files(
         == {"new": f"A  {path}\0", "modified": f"M  {path}\0", "unchanged": ""}[case]
     )
     if case != "unchanged":
-        assert (
-            (repo / path)
-            .readlink()
-            .name.endswith(hashlib.sha256(content).hexdigest() + ".nwb")
-        )
-
-
-@pytest.mark.ai_generated
-@pytest.mark.parametrize(
-    "case", ["present", "registered", "unlisted", "missing", "filtered", "verify"]
-)
-async def test_process_blob_unchanged_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """
-    An asset whose metadata has not changed since the last backup is left
-    alone if its file is in the backup -- be it only as a link to a key
-    whose content is not here, as nearly every file of a mirror is -- or if
-    the asset filter excludes it; but it is added again if the file is
-    missing (#153), which verify mode reports as an incomplete backup.
-
-    That its file is there is taken from the tracker's walk of the backup,
-    with no look at the filesystem, which is for a path the walk did not
-    find ("unlisted").
-    """
-    repo = tmp_path / "ds"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    git(repo, "annex", "init", "-q")
-    (repo / ".gitattributes").write_text("* annex.largefiles=anything\n")
-    path = obscure_asset_path("data.nwb")
-    content = b"content\n"
-    if case in ("present", "unlisted"):
-        (repo / path).parent.mkdir(parents=True)
-        (repo / path).write_bytes(content)
-    elif case == "registered":
-        # As `process_blob()` itself leaves a binary asset
-        (repo / path).parent.mkdir(parents=True)
-        key = f"SHA256E-s{len(content)}--{hashlib.sha256(content).hexdigest()}.nwb"
-        git(repo, "annex", "fromkey", "--force", "--", key, path)
-        assert (repo / path).is_symlink() and not (repo / path).exists()
-    git(repo, "annex", "add", "-q", "--", ".")
-    git(repo, "commit", "-q", "-m", "Initial")
-    config = BackupConfig(
-        backup_root=tmp_path,
-        asset_filter=re.compile("^nomatch$") if case == "filtered" else None,
-    )
-    if case == "verify":
-        with pytest.raises(UnexpectedChangeError, match="missing from the backup"):
-            await run_process_blob(
-                repo,
-                path,
-                content,
-                monkeypatch,
-                md_diff=None,
-                config=config,
-                error_on_change=True,
-            )
-        assert not (repo / path).is_symlink()
-        assert git(repo, "status", "--porcelain", "-z") == ""
-        return
-    tracker = MagicMock(spec=AssetTracker)
-    looked_at: list[str] = []
-    real_lexists = os.path.lexists
-
-    def spy_lexists(p: str | Path) -> bool:
-        looked_at.append(str(p))
-        return real_lexists(p)
-
-    monkeypatch.setattr(os.path, "lexists", spy_lexists)
-    removed, report = await run_process_blob(
-        repo,
-        path,
-        content,
-        monkeypatch,
-        md_diff=None,
-        config=config,
-        tracker=tracker,
-        # A file that is there is nothing for verify to report
-        error_on_change=case in ("present", "registered", "unlisted"),
-        found=frozenset() if case == "unlisted" else None,
-    )
-    monkeypatch.undo()
-    assert removed == []
-    tracker.finish_asset.assert_called_once_with(path)
-    assert (str(repo / path) in looked_at) == (case in ("unlisted", "missing"))
-    status = git(repo, "status", "--porcelain", "-z")
-    assert status == (f"A  {path}\0" if case == "missing" else "")
-    assert (report.readded, report.added, report.registered, report.failed) == (
-        (1, 1, 1, 0) if case == "missing" else (0, 0, 0, 0)
-    )
-    if case == "missing":
         assert (
             (repo / path)
             .readlink()
@@ -360,49 +263,6 @@ def test_report_update_adds_every_field() -> None:
 
 
 @pytest.mark.ai_generated
-@pytest.mark.parametrize("readded", [0, 2])
-async def test_sync_assets_warns_of_readded_assets(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    readded: int,
-) -> None:
-    """
-    Assets added again are logged at INFO each, so the one WARNING with their
-    count is all that tells of them -- also when the sync then fails.
-    """
-    report = Report(added=readded, registered=readded, readded=readded, failed=1)
-    monkeypatch.setattr(
-        "backups2datalad.syncer.async_assets", AsyncMock(return_value=report)
-    )
-    manager = Manager(
-        config=BackupConfig(backup_root=tmp_path), gh=None, log=plog, token="token"
-    )
-    syncer = Syncer(
-        manager=manager,
-        dandiset=MagicMock(),
-        ds=MagicMock(),
-        tracker=MagicMock(spec=AssetTracker),
-        error_on_change=False,
-    )
-    with caplog.at_level(logging.WARNING, logger="backups2datalad"):
-        with pytest.raises(RuntimeError, match="1 asset failed to download"):
-            await syncer.sync_assets([])
-    expected = (
-        "2 assets recorded in .dandi/assets.json had no file in the backup"
-        " and had to be added again"
-    )
-    # Not all of `caplog.records`: with the root logger at DEBUG, as the full
-    # suite leaves it, asyncio's "Using selector: ..." is among them.
-    warnings = [
-        r.getMessage()
-        for r in caplog.records
-        if r.name.startswith("backups2datalad") and r.levelno >= logging.WARNING
-    ]
-    assert warnings == ([expected] if readded else [])
-
-
-@pytest.mark.ai_generated
 @pytest.mark.parametrize("gc_assets", [False, True])
 async def test_dump_asset_metadata_garbage(tmp_path: Path, gc_assets: bool) -> None:
     """
@@ -428,9 +288,6 @@ async def test_dump_asset_metadata_garbage(tmp_path: Path, gc_assets: bool) -> N
     # As the asset loop leaves things for an asset the server still lists
     tracker.remote_assets.add(kept)
     tracker.local_assets.discard(kept)
-    # What was found when the sync started is not forgotten along the way
-    assert tracker.was_in_backup(kept)
-    assert not tracker.was_in_backup(gone)
     dandiset = MagicMock()
     dandiset.identifier = "000001"
     dandiset.version_id = "draft"
@@ -476,17 +333,13 @@ async def run_process_blob(
     error_on_change: bool = False,
     from_key: AsyncMock | None = None,
     register_url: AsyncMock | None = None,
-    found: frozenset[str] | None = None,
 ) -> tuple[list[str], Report]:
     """
     Run `process_blob()` on a binary asset at ``path`` with ``content``, the
     tracker reporting ``md_diff`` for its metadata, and return the paths it
     ran `git rm` on and its report.  ``from_key`` stands in for
-    `AsyncAnnex.from_key()`.  The tracker knows of the files ``found``, by
-    default of those in ``repo`` now, as `AssetTracker.from_dataset()` would.
+    `AsyncAnnex.from_key()`.
     """
-    if found is None:
-        found = frozenset(dataset_files(repo))
     ds = AsyncDataset(repo)
     real_remove = ds.remove
     removed: list[str] = []
@@ -499,7 +352,6 @@ async def run_process_blob(
     if tracker is None:
         tracker = MagicMock(spec=AssetTracker)
     tracker.register_asset.return_value = md_diff
-    tracker.was_in_backup.side_effect = found.__contains__
     blob = MagicMock(spec=BlobBackup)
     blob.path = path
     blob.asset = MagicMock(
