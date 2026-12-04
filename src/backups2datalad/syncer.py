@@ -163,11 +163,24 @@ class Syncer:
             # to ease troubleshooting, let's list some which were GCed
             listing = ", ".join(self.garbage_assets[:3])
             if len(self.garbage_assets) > 3:
-                listing += f" and {len(self.garbage_assets) - 3} more."
+                listing += f" and {len(self.garbage_assets) - 3} more"
+            # Metadata for assets neither on the server nor in the backup is
+            # garbage whatever put it there, but that wants looking into.
+            # The whole command, as a plain rerun may not get this far: this
+            # run may have committed the server's timestamp already (so the
+            # next one skips the Dandiset as not modified), or left the
+            # state file or deletions staged (so the next one refuses the
+            # dirty mirror).
+            dandiset_id = self.dandiset.identifier
             raise UnexpectedChangeError(
-                f"Dandiset {self.dandiset.identifier}:"
+                f"Dandiset {dandiset_id}:"
                 f" {quantify(len(self.garbage_assets), 'asset')}"
-                f" garbage-collected from assets.json: {listing}"
+                f" garbage-collected from assets.json: {listing}."
+                "  Such metadata is for assets neither on the server nor in"
+                " the backup; once it is clear why, drop it with"
+                f" `update-from-backup --mode force --gc-assets {dandiset_id}`"
+                " (after `git reset --hard` in the mirror, should this run"
+                " have left it dirty)"
             )
         self.tracker.dump()
         await self.ds.add(".dandi/assets.json")
