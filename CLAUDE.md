@@ -439,6 +439,7 @@ flushes, and can lose, that one alone.)  In git-annex's source (read in
   given 20 such files, a 305 s pause and 20 more, left 23, 32, 2 and 0 of the
   40 untracked in four runs (10, 14, 1 and 0 `index.lock` errors, always exit
   0); with `--jobs 1`, none in two runs; with files it annexes, none in three.
+  Reported, with the scripts, as con/git-annex#311.
 
 Our `git rm` (`AsyncDataset.remove()`) is retried when it finds the lock taken
 (`_retry_on_git_lock()`); git-annex's flush is not.  So any Git command of
