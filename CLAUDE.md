@@ -418,9 +418,11 @@ and 105).  A lost index update (above) leaves exactly that, and it is
 reproduced: with `.git/index.lock` in place, `git annex add`, `fromkey` and
 `addurl` (batch or not) report success, exit 0 and leave the file untracked
 (git-annex 10.20261113; `lose_fromkey()` in `test/test_consistent_commits.py`
-does it).  That this is what happened in those runs is seen for 000571 in
-2025-06 (#72 has Git's complaint about the lock) and inferred for the rest:
-the complaint goes to git-annex's stderr, which our log file does not have.
+does it; reported as con/git-annex#311).  That this is what happened in those
+runs is seen for 000571 in 2025-06 (#72 has Git's complaint about the lock)
+and inferred for the rest: the complaint goes to git-annex's stderr, which
+our log file does not have.  It was seen again for 001769 on 2026-12-03: six
+such complaints in a run that then failed "still dirty after committing".
 Three things keep such a commit from being made, none of them a look at each
 file:
 
