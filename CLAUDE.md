@@ -406,6 +406,78 @@ writing nothing -- can cost git-annex a batch of files:
   than closing it: replaced files still take the lock, and `fromkey` and
   `addurl` take it themselves.
 
+## Commits Agree with `assets.json`
+
+A commit of a Dandiset's mirror must not record in `.dandi/assets.json` an
+asset whose file it lacks.  With its metadata unchanged, such an asset is
+"nothing to do" on every later sync; and once the archive deletes it, its
+metadata fails the sync as garbage (#153).  Such commits were made: 000571's
+`131edcc928` (2025-06, "54842 files added" with 7275 in its diff) and
+`485764ef11` (2026-10: 177011 and 53671), 001697's `5cbec500` (2026-11: 113
+and 105).  A lost index update (above) leaves exactly that, and it is
+reproduced: with `.git/index.lock` in place, `git annex add`, `fromkey` and
+`addurl` (batch or not) report success, exit 0 and leave the file untracked
+(git-annex 10.20261113; `lose_fromkey()` in `test/test_consistent_commits.py`
+does it; reported as con/git-annex#311).  That this is what happened in those
+runs is seen for 000571 in 2025-06 (#72 has Git's complaint about the lock)
+and inferred for the rest: the complaint goes to git-annex's stderr, which
+our log file does not have.  It was seen again for 001769 on 2026-12-03: six
+such complaints in a run that then failed "still dirty after committing".
+Three things keep such a commit from being made, none of them a look at each
+file:
+
+- `AsyncDataset.add()` -- `git annex add`, which stages our own metadata
+  files -- asks Git whether the file got staged, and tries again
+  (`STAGING_RETRY_DELAYS`) if not: git-annex exits 0 either way.
+- `stage_recorded_assets()` (`asyncer.py`), called before the two commits of
+  a sync that can change `assets.json` (`async_assets()`'s and
+  `sync_dataset()`'s last), compares the paths recorded as backed up with the
+  index (`AsyncDataset.get_asset_files()`, one `git ls-files`).  Those not in
+  the index but in the working tree as a file or a link, which is what a lost
+  update leaves, are staged with a WARNING: `AsyncDataset.stage()`, a `git
+  update-index --add` fed the paths (so they are not pathspecs) that waits out
+  a lock on the index as `remove()` does.  A directory is not staged: a Zarr
+  cloned but not added as a submodule would be committed without its entry in
+  `.gitmodules`.  If any recorded asset is then still not in the index, no
+  commit is made and the sync fails.
+- `AssetTracker.drop_orphans()`, called when a sync loads the record, drops
+  the metadata of assets that are not in the index, with a WARNING.  The sync
+  then adds those still in the archive again like new ones, and has forgotten
+  those the archive deleted since, so they raise no garbage error.  The
+  commit that takes the records out of `assets.json` -- the first one made
+  after the record is dumped, be it `async_assets()`'s or the last
+  (`AssetTracker.take_dropped()`) -- says "N assets recorded without files
+  dropped from .dandi/assets.json".  A run that finds the asset listing
+  unstable dumps nothing, and so says nothing of them.
+
+For the last to hold up, a record has to go when its file does:
+`process_blob()` drops the record of an asset it replaces
+(`AssetTracker.forget_asset()`) along with the `git rm` of the old file, so
+that a replacement that then fails to arrive does not leave a record without
+a file -- which `stage_recorded_assets()` would refuse to commit.
+
+A mirror already holding such records keeps them until it is next synced.
+One whose Dandiset has not changed since is skipped by `update_dandiset()`,
+so repairing it takes `update-from-backup --mode force <id>`.  `--mode
+verify` does sync it, and raises `UnexpectedChangeError` ("the backup is
+incomplete") instead of dropping anything -- when the Dandiset's timestamp
+is unchanged, that is: a Dandiset that did change is synced by verify as by
+any other mode, and so repaired.  A mirror found dirty with recorded files
+left untracked is better staged and committed than cleaned: cleaning turns
+them into such records, for the next sync to register all over again.
+
+The same listing replaced the walk of the working tree (`dataset_files()`,
+there since the first version of the script) that told `AssetTracker` which
+files the mirror has: 55 ms instead of 2.3 s for 100k files.  A sync requires
+a clean mirror, and there the two agree but for what Git does not report as
+dirt: files it ignores (the walk listed them, and `prune_deleted()` "deleted"
+them, to no effect, on every run), and index entries with nothing in the
+working tree (skip-worktree; a submodule neither checked out nor listed in
+`.gitmodules`), which the walk missed.  A mirror is expected to have neither.
+
+An asset filter exempts the assets it leaves out from the last two checks: a
+filtered run records their metadata without their files.
+
 ## Asset Paths on Command Lines
 
 Asset paths come from the archive and are passed to Git and git-annex as they

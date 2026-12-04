@@ -40,6 +40,7 @@ from .util import (
     AssetTracker,
     MirrorMissingError,
     UnexpectedChangeError,
+    describe_dropped,
     format_errors,
     key2hash,
     maxdatetime,
@@ -75,12 +76,14 @@ class Report:
         self.hash_mismatches += other.hash_mismatches
         self.old_unhashed += other.old_unhashed
 
-    def get_commit_message(self) -> str:
+    def get_commit_message(self, dropped: int = 0) -> str:
         msgparts = []
         if self.added:
             msgparts.append(f"{quantify(self.added, 'file')} added")
         if self.updated:
             msgparts.append(f"{quantify(self.updated, 'file')} updated")
+        if dropped:
+            msgparts.append(describe_dropped(dropped))
         if not msgparts:
             msgparts.append("Only some metadata updates")
         return f"[backups2datalad] {', '.join(msgparts)}"
@@ -301,6 +304,10 @@ class Downloader:
                     # which are not retried, lose their files while we hold
                     # that lock (#72).
                     await self.ds.remove(blob.path)
+                    # The record goes with the file it described: should the
+                    # replacement then fail to arrive, a commit is not to list
+                    # an asset whose file was just removed from it.
+                    self.tracker.forget_asset(blob.path)
             if to_update:
                 # Text files above the size limit are annexed as well; cf. the
                 # `.gitattributes` policy set by `cfg_dandiset`.
@@ -577,6 +584,64 @@ async def git_add_manually(
     return failed
 
 
+async def stage_recorded_assets(
+    ds: AsyncDataset, tracker: AssetTracker, config: BackupConfig, log: PrefixedLogger
+) -> None:
+    """
+    See that every asset recorded as backed up is in the index, staging those
+    that are not; to be called before a commit, which is not to be made of a
+    state that `.dandi/assets.json` misdescribes.
+
+    git-annex reports a file added before it updates the index, and does not
+    notice if that update then fails, which it does with `.git/index.lock`
+    taken (#72).  The file is in the working tree all the same, so `git add`
+    it, trying again while the index is locked.  Recorded assets with no file
+    to stage are an error: the commit would list assets the backup lacks, and
+    nothing would ever fetch them (#153).
+    """
+
+    def is_file(path: str) -> bool:
+        # Not a directory: a Zarr's clone is `git submodule add`'s to stage,
+        # along with its entry in `.gitmodules`
+        p = ds.pathobj / path
+        return p.is_symlink() or p.is_file()
+
+    unstaged = tracker.get_unstaged(await ds.get_asset_files(), config)
+    if not unstaged:
+        return
+    present = [p for p in unstaged if is_file(p)]
+    if present:
+        log.warning(
+            "%s reported added by git-annex but not staged (index locked?);"
+            " staging: %s",
+            quantify(len(present), "asset"),
+            abbreviate_paths(present),
+        )
+        await ds.stage(present)
+        unstaged = tracker.get_unstaged(await ds.get_asset_files(), config)
+    if unstaged:
+        missing = [p for p in unstaged if not os.path.lexists(ds.pathobj / p)]
+        if len(missing) == len(unstaged):
+            where = "not in the working tree"
+        elif not missing:
+            where = "in the working tree"
+        else:
+            where = f"{len(missing)} of them not in the working tree"
+        raise RuntimeError(
+            f"{ds.path}: {quantify(len(unstaged), 'asset')} recorded in"
+            f" .dandi/assets.json but not staged, and {where}; not committing:"
+            f" {abbreviate_paths(unstaged)}"
+        )
+
+
+def abbreviate_paths(paths: list[str], limit: int = 3) -> str:
+    """The first ``limit`` of ``paths``, quoted, and how many more there are"""
+    s = ", ".join(map(shlex.quote, paths[:limit]))
+    if len(paths) > limit:
+        s += f" and {len(paths) - limit} more"
+    return s
+
+
 async def async_assets(
     dandiset: RemoteDandiset,
     ds: AsyncDataset,
@@ -692,9 +757,16 @@ async def async_assets(
                     await ds.set_assets_state(AssetsState(timestamp=ts))
                     manager.log.debug("Checking whether repository is dirty ...")
                     if await ds.is_dirty():
+                        await stage_recorded_assets(
+                            ds, tracker, manager.config, manager.log
+                        )
                         manager.log.info("Committing changes")
+                        # This commit has assets.json as just dumped, so it
+                        # is the one to say what was dropped from it
                         await ds.commit(
-                            message=dm.report.get_commit_message(),
+                            message=dm.report.get_commit_message(
+                                dropped=tracker.take_dropped()
+                            ),
                             commit_date=timestamp,
                         )
                         manager.log.debug("Commit made")

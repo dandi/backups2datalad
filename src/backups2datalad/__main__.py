@@ -170,9 +170,10 @@ def print_logfile(
     help=(
         "How to decide whether to back up a Dandiset.  'timestamp' — only if"
         " timestamp of last backup is older than modified timestamp on server;"
-        " 'force' — always; 'verify' — always, but error if there are any"
-        " changes without a change to the timestamp.  [default: timestamp,"
-        " unless different value set via config file]"
+        " 'force' — always; 'verify' — always, but error if, without a change"
+        " to the timestamp, there are any changes or the backup lacks a file"
+        " assets.json records.  [default: timestamp, unless different value"
+        " set via config file]"
     ),
 )
 @click.option(
